@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+
+# Streamlit
+.streamlit/
+
+# Dados e logs locais (não versionar)
+Mega-Sena.xlsx
+megasena_geracoes.jsonl
+*.jsonl
+
+# Editores / OS
+.vscode/
+.DS_Store
+Thumbs.db

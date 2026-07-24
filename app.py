@@ -215,6 +215,79 @@ def is_good_game(nums, min_impares, max_impares, max_consecutivos, max_por_dezen
     return True
 
 
+def evaluate_game_detailed(nums, min_impares, max_impares, max_consecutivos, max_por_dezena):
+    """
+    Verifica um jogo (6 dezenas) contra as heurísticas configuradas,
+    retornando o veredito geral + o detalhamento de cada critério.
+    """
+    nums_sorted = sorted(int(n) for n in nums)
+    odd = sum(n % 2 == 1 for n in nums_sorted)
+    even = len(nums_sorted) - odd
+    max_seq = count_consecutivos(nums_sorted)
+    groups = Counter(dezenas_group(n) for n in nums_sorted)
+    max_group_count = max(groups.values()) if groups else 0
+    soma = sum(nums_sorted)
+
+    checks = [
+        {
+            "criterio": "Nº de ímpares/pares",
+            "valor": f"{odd} ímpares / {even} pares",
+            "limite": f"entre {min_impares} e {max_impares} ímpares",
+            "ok": min_impares <= odd <= max_impares,
+        },
+        {
+            "criterio": "Sequência consecutiva",
+            "valor": f"maior sequência = {max_seq}",
+            "limite": f"máx. {max_consecutivos}",
+            "ok": max_seq <= max_consecutivos,
+        },
+        {
+            "criterio": "Concentração por dezena (grupos de 10)",
+            "valor": f"máx. {max_group_count} número(s) na mesma dezena",
+            "limite": f"máx. {max_por_dezena}",
+            "ok": max_group_count <= max_por_dezena,
+        },
+    ]
+    aprovado = all(c["ok"] for c in checks)
+
+    return {
+        "nums": nums_sorted,
+        "aprovado": aprovado,
+        "checks": checks,
+        "soma": soma,
+        "impares": odd,
+        "pares": even,
+        "max_seq": max_seq,
+        "max_por_dezena_real": max_group_count,
+    }
+
+
+def get_number_stats(df: pd.DataFrame, nums):
+    """Frequência histórica (contagem + %) de cada número informado."""
+    all_nums = df[BOLAS_COLS].to_numpy().reshape(-1)
+    counts = Counter(all_nums)
+    total = len(all_nums)
+    stats = []
+    for n in nums:
+        c = int(counts.get(n, 0))
+        pct = (c / total) * 100.0 if total else 0.0
+        stats.append({"n": int(n), "count": c, "pct": float(pct)})
+    return stats
+
+
+def check_historical_match(df: pd.DataFrame, nums):
+    """Verifica se essa combinação exata (mesmas 6 dezenas) já saiu no histórico."""
+    target = frozenset(int(n) for n in nums)
+    bolas = df[BOLAS_COLS].to_numpy()
+    for i, row in enumerate(bolas):
+        if frozenset(int(x) for x in row) == target:
+            info = {"index": int(i)}
+            if DATA_COL in df.columns and pd.notna(df.iloc[i][DATA_COL]):
+                info["data"] = df.iloc[i][DATA_COL]
+            return True, info
+    return False, None
+
+
 # =========================
 # POOL + SCORE
 # =========================
@@ -846,8 +919,8 @@ if "runs" not in st.session_state:
 if "last_run_key" not in st.session_state:
     st.session_state["last_run_key"] = None
 
-tab_stats, tab_run, tab_report, tab_export, tab_debug = st.tabs(
-    ["📊 Estatísticas", "✅ Jogos", "🧾 Relatório", "⬇️ Exportar", "🧪 Debug"]
+tab_stats, tab_run, tab_check, tab_report, tab_export, tab_debug = st.tabs(
+    ["📊 Estatísticas", "✅ Jogos", "🎯 Testar jogo", "🧾 Relatório", "⬇️ Exportar", "🧪 Debug"]
 )
 
 # =========================
@@ -1040,6 +1113,112 @@ with tab_run:
 
     else:
         st.info("Clique em **Gerar jogos** para rodar. Resultados ficam em cache na sessão.")
+
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# =========================
+# Testar jogo (usuário informa 6 números)
+# =========================
+with tab_check:
+    st.markdown('<div class="card">', unsafe_allow_html=True)
+    st.subheader("🎯 Testar um jogo específico")
+    st.caption(
+        "Informe 6 números (1 a 60) e veja se o jogo passa nas heurísticas atuais da sidebar, "
+        "além do score e das estatísticas históricas."
+    )
+
+    nums_text = st.text_input(
+        "Números do jogo (separados por vírgula ou espaço)",
+        value=st.session_state.get("check_nums_text", ""),
+        placeholder="Ex.: 05, 12, 23, 34, 45, 56",
+        key="check_nums_text_input",
+    )
+    st.session_state["check_nums_text"] = nums_text
+
+    check_btn = st.button("🔍 Verificar jogo", type="primary")
+
+    if check_btn:
+        raw = nums_text.replace(",", " ").split()
+        parse_error = None
+        nums_parsed = []
+
+        if len(raw) != 6:
+            parse_error = f"Informe exatamente 6 números (você digitou {len(raw)})."
+        else:
+            try:
+                nums_parsed = [int(x) for x in raw]
+            except ValueError:
+                parse_error = "Use apenas números inteiros, separados por vírgula ou espaço."
+
+            if not parse_error:
+                if any(n < 1 or n > 60 for n in nums_parsed):
+                    parse_error = "Todos os números devem estar entre 1 e 60."
+                elif len(set(nums_parsed)) != 6:
+                    parse_error = "Os 6 números devem ser distintos (sem repetição)."
+
+        if parse_error:
+            st.error(parse_error)
+        else:
+            w_freq_n, w_recency_n = normalize_weights(w_freq, w_recency)
+            p = build_weights(df, w_freq=w_freq_n, w_recency=w_recency_n, recency_lambda=float(recency_lambda))
+            score = game_score(nums_parsed, p)
+
+            ev = evaluate_game_detailed(
+                nums_parsed,
+                min_impares=int(min_impares),
+                max_impares=int(max_impares),
+                max_consecutivos=int(max_consecutivos),
+                max_por_dezena=int(max_por_dezena),
+            )
+
+            ja_saiu, info_saiu = check_historical_match(df, nums_parsed)
+
+            st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
+
+            if ev["aprovado"]:
+                st.success(f"✅ Jogo **{fmt_nums(ev['nums'])}** aprovado pelas heurísticas atuais.")
+            else:
+                st.warning(f"⚠️ Jogo **{fmt_nums(ev['nums'])}** reprovado em pelo menos um critério (veja a tabela abaixo).")
+
+            if ja_saiu:
+                data_txt = ""
+                if info_saiu and "data" in info_saiu:
+                    data_txt = f" em {info_saiu['data'].strftime('%d/%m/%Y')}"
+                st.info(f"📌 Esta combinação exata (mesmas 6 dezenas) já saiu no histórico{data_txt}.")
+
+            st.markdown('<div class="grid">', unsafe_allow_html=True)
+            icon_card("🧮", "Score (log-prob.)", f"{score:.4f}", "Quanto maior, mais alinhado aos pesos atuais")
+            icon_card("➗", "Soma das dezenas", str(ev["soma"]), "")
+            icon_card("🔢", "Ímpares / Pares", f"{ev['impares']} / {ev['pares']}", "")
+            icon_card("📶", "Maior sequência", str(ev["max_seq"]), "números consecutivos")
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
+            st.markdown("#### Critérios (heurísticas configuradas na sidebar)")
+            checks_df = pd.DataFrame(
+                [
+                    {
+                        "Critério": c["criterio"],
+                        "Valor do jogo": c["valor"],
+                        "Limite configurado": c["limite"],
+                        "OK?": "✅" if c["ok"] else "❌",
+                    }
+                    for c in ev["checks"]
+                ]
+            )
+            st.dataframe(checks_df, use_container_width=True, hide_index=True)
+
+            st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
+            st.markdown("#### Frequência histórica de cada número do jogo")
+            stats = get_number_stats(df, ev["nums"])
+            stats_df = pd.DataFrame(stats).rename(
+                columns={"n": "Número", "count": "Sorteios em que saiu", "pct": "% dos sorteios"}
+            )
+            stats_df["Número"] = stats_df["Número"].map(lambda x: f"{x:02d}")
+            stats_df["% dos sorteios"] = stats_df["% dos sorteios"].map(lambda x: f"{x:.2f}%")
+            st.dataframe(stats_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("Digite os 6 números e clique em **Verificar jogo**.")
 
     st.markdown("</div>", unsafe_allow_html=True)
 
