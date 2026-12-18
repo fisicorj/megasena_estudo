@@ -12,7 +12,9 @@ import pandas as pd
 import streamlit as st
 
 # PDF (reportlab)
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, ListFlowable, ListItem
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, ListFlowable, ListItem, Preformatted
+from xml.sax.saxutils import escape as xml_escape
+import re
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import cm, mm
@@ -39,13 +41,6 @@ def now_sp():
 def bytes_hash_sha256(data: bytes) -> str:
     h = hashlib.sha256()
     h.update(data)
-    return h.hexdigest()
-
-def file_hash_sha256(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
     return h.hexdigest()
 
 def save_log(record: dict, path: str):
@@ -106,22 +101,32 @@ def parse_seed_text(seed_text: str) -> int:
 def load_megasena_from_df(df: pd.DataFrame) -> pd.DataFrame:
     if DATA_COL in df.columns:
         df[DATA_COL] = pd.to_datetime(df[DATA_COL], dayfirst=True, errors="coerce")
+    faltando = [c for c in BOLAS_COLS if c not in df.columns]
+    if faltando:
+        raise ValueError(f"Colunas ausentes na planilha: {', '.join(faltando)}")
     df = df.dropna(subset=BOLAS_COLS).copy()
     df[BOLAS_COLS] = df[BOLAS_COLS].astype(int)
+    fora = ~df[BOLAS_COLS].isin(range(1, 61)).all(axis=1)
+    if fora.any():
+        raise ValueError(f"{int(fora.sum())} linha(s) com dezenas fora de 1..60 (ex.: linha {int(df.index[fora][0]) + 2} da planilha).")
     if DATA_COL in df.columns and df[DATA_COL].notna().any():
         df = df.sort_values(DATA_COL).reset_index(drop=True)
     return df
 
+@st.cache_data(show_spinner="Lendo planilha...")
+def _load_megasena_bytes(data: bytes) -> pd.DataFrame:
+    return load_megasena_from_df(pd.read_excel(BytesIO(data), engine="openpyxl"))
+
 def load_megasena_from_upload(uploaded_file) -> tuple[pd.DataFrame, str, str]:
     data = uploaded_file.getvalue()
     sha = bytes_hash_sha256(data)
-    df = pd.read_excel(BytesIO(data), engine="openpyxl")
-    return load_megasena_from_df(df), sha, uploaded_file.name
+    return _load_megasena_bytes(data).copy(), sha, uploaded_file.name
 
 def load_megasena_from_path(path: str) -> tuple[pd.DataFrame, str, str]:
-    sha = file_hash_sha256(path)
-    df = pd.read_excel(path, engine="openpyxl")
-    return load_megasena_from_df(df), sha, path
+    with open(path, "rb") as f:
+        data = f.read()
+    sha = bytes_hash_sha256(data)
+    return _load_megasena_bytes(data).copy(), sha, path
 
 
 # =========================
@@ -166,7 +171,9 @@ def build_weights(df: pd.DataFrame, w_freq: float, w_recency: float, recency_lam
     rec_arr = np.zeros(61, dtype=float)
     if (DATA_COL in df.columns) and df[DATA_COL].notna().any():
         last_date = df[DATA_COL].max()
-        ages = (last_date - df[DATA_COL]).dt.days.fillna(0).to_numpy()
+        ages_s = (last_date - df[DATA_COL]).dt.days
+        # sem data => trata como o sorteio mais antigo (antes: idade 0 = mais recente)
+        ages = ages_s.fillna(ages_s.max()).to_numpy(dtype=float)
     else:
         ages = (len(df) - 1 - np.arange(len(df))).astype(float)
 
@@ -237,7 +244,7 @@ def evaluate_game_detailed(nums, min_impares, max_impares, max_consecutivos, max
         },
         {
             "criterio": "Sequência consecutiva",
-            "valor": f"maior sequência = {max_seq}",
+            "valor": f"{max_seq} par(es) encadeado(s) = {max_seq + 1 if max_seq else 0} números seguidos",
             "limite": f"máx. {max_consecutivos}",
             "ok": max_seq <= max_consecutivos,
         },
@@ -393,9 +400,16 @@ def select_top_without_ruining(
     max_overlap_with_coverage: int,
     dont_increase_peak: bool,
 ):
+    """
+    Overlap = maior número de dezenas em comum com QUALQUER jogo já escolhido
+    (cobertura + TOPs anteriores). Antes era "quantas dezenas já apareceram em
+    algum jogo", o que dava sempre 6/6 quando a cobertura usava os 60 números
+    e impedia qualquer TOP.
+    """
     top_games = []
     used_total = used_counts.copy()
     current_peak = max(used_total.values()) if used_total else 0
+    chosen_sets = [frozenset(g) for g in chosen_set]
 
     for base_s, nums in scored:
         if len(top_games) >= k:
@@ -404,7 +418,8 @@ def select_top_without_ruining(
             continue
 
         nums_list = list(nums)
-        overlap = sum(1 for n in nums_list if used_total[n] > 0)
+        nums_fs = frozenset(nums_list)
+        overlap = max((len(nums_fs & g) for g in chosen_sets), default=0)
         if overlap > max_overlap_with_coverage:
             continue
 
@@ -424,6 +439,7 @@ def select_top_without_ruining(
 
         top_games.append({"nums": nums_list, "score": float(base_s), "overlap_with_20": int(overlap)})
         chosen_set.add(nums)
+        chosen_sets.append(nums_fs)
         for n in nums_list:
             used_total[n] += 1
         current_peak = max(current_peak, new_peak)
@@ -507,6 +523,13 @@ def build_report_text(result: dict) -> str:
 # =========================
 # PDF REPORT (reportlab) - Relatório textual
 # =========================
+def md_to_rl(text: str) -> str:
+    """Converte o markdown simples do resumo (**negrito**, `código`) para a marcação do reportlab."""
+    t = xml_escape(text)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+    t = re.sub(r"`(.+?)`", r'<font name="Courier">\1</font>', t)
+    return t
+
 def build_report_pdf(result: dict) -> bytes:
     buffer = BytesIO()
     doc = SimpleDocTemplate(
@@ -529,14 +552,14 @@ def build_report_pdf(result: dict) -> bytes:
     story.append(Paragraph("Relatório – Geração de Jogos (Mega-Sena)", styles["TitleBig"]))
     story.append(Paragraph(f"Data/Hora (SP): {result['timestamp_sp']}", styles["Small"]))
     story.append(Paragraph(f"Seed: {result['seed']}", styles["Small"]))
-    story.append(Paragraph(f"Arquivo: {result['excel_name']}<br/>SHA256: {result['excel_sha256']}", styles["Small"]))
+    story.append(Paragraph(f"Arquivo: {xml_escape(str(result['excel_name']))}<br/>SHA256: {result['excel_sha256']}", styles["Small"]))
     story.append(Spacer(1, 12))
 
     story.append(Paragraph("<b>Resumo executivo</b>", styles["Heading2"]))
     bullets = build_exec_summary(result)
     story.append(
         ListFlowable(
-            [ListItem(Paragraph(b, styles["Normal"])) for b in bullets],
+            [ListItem(Paragraph(md_to_rl(b), styles["Normal"])) for b in bullets],
             bulletType="bullet",
             start="circle",
             leftIndent=18,
@@ -564,10 +587,10 @@ def build_report_pdf(result: dict) -> bytes:
 
     story.append(Spacer(1, 14))
     story.append(Paragraph("<b>Métricas (20 jogos)</b>", styles["Heading2"]))
-    story.append(Paragraph(json.dumps(result["coverage_metrics_20"], ensure_ascii=False, indent=2), styles["Mono"]))
+    story.append(Preformatted(json.dumps(result["coverage_metrics_20"], ensure_ascii=False, indent=2), styles["Mono"]))
     story.append(Spacer(1, 10))
     story.append(Paragraph("<b>Métricas (total)</b>", styles["Heading2"]))
-    story.append(Paragraph(json.dumps(result["coverage_metrics_total"], ensure_ascii=False, indent=2), styles["Mono"]))
+    story.append(Preformatted(json.dumps(result["coverage_metrics_total"], ensure_ascii=False, indent=2), styles["Mono"]))
 
     doc.build(story)
     pdf = buffer.getvalue()
@@ -732,7 +755,7 @@ def build_canhoto_pdf_visual_only_picks(
     # TOP separado
     if top2:
         c.showPage()
-        render_list(top2, kind="TOP", page_title="TOP 2 (separado)")
+        render_list(top2, kind="TOP", page_title=f"TOP {len(top2)} (separado)")
 
     c.save()
     pdf = buf.getvalue()
@@ -790,9 +813,6 @@ def icon_card(icon: str, title: str, value: str, sub: str = ""):
         unsafe_allow_html=True,
     )
 
-def style_top_table(df: pd.DataFrame):
-    return df
-
 
 # =========================
 # STREAMLIT APP
@@ -816,7 +836,7 @@ with st.sidebar:
     )
     st.session_state["compact"] = compact_toggle
 
-    modo_didatico = st.toggle("Modo didático (avisos)", value=False)
+    modo_didatico = st.toggle("Modo didático (avisos)", value=True)
 
     st.divider()
     st.header("⚙️ Execução")
@@ -854,7 +874,7 @@ with st.sidebar:
 
     st.divider()
     st.header("🧩 Heurísticas")
-    max_consecutivos = st.number_input("MAX_CONSECUTIVOS", 0, 5, 2, 1)
+    max_consecutivos = st.number_input("MAX_CONSECUTIVOS", 0, 5, 2, 1, help="Máximo de pares consecutivos encadeados. Ex.: 2 permite 3 números seguidos (10-11-12), mas não 4.")
     min_impares = st.number_input("MIN_IMPARES", 0, 6, 2, 1)
     max_impares = st.number_input("MAX_IMPARES", 0, 6, 4, 1)
     max_por_dezena = st.number_input("MAX_POR_DEZENA", 1, 6, 3, 1)
@@ -863,7 +883,7 @@ with st.sidebar:
     st.header("🛡️ Cobertura/TOP")
     cover_beta = st.slider("COVER_BETA", 0.0, 2.0, 0.45, 0.01)
     max_count_total = st.number_input("MAX_COUNT_PER_NUMBER_TOTAL", 1, 10, 3, 1)
-    max_overlap = st.number_input("MAX_OVERLAP_WITH_COVERAGE", 0, 6, 4, 1)
+    max_overlap = st.number_input("MAX_OVERLAP_WITH_COVERAGE", 0, 6, 4, 1, help="Máximo de dezenas em comum com qualquer jogo já escolhido.")
     dont_increase_peak = st.toggle("DONT_INCREASE_PEAK", value=True)
 
     st.divider()
@@ -878,7 +898,6 @@ inject_css(modo_compact)
 def exit_compact():
     st.session_state["compact"] = False
     st.session_state["compact_toggle_sidebar"] = False
-    st.rerun()
 
 if modo_compact:
     cols = st.columns([2, 6, 2])
@@ -935,14 +954,14 @@ with tab_stats:
         for col in BOLAS_COLS:
             tdf = pd.DataFrame(top_pos[col])
             st.markdown(f"**{col}**")
-            st.dataframe(style_top_table(tdf), use_container_width=True, hide_index=True)
+            st.dataframe(tdf, use_container_width=True, hide_index=True)
         st.markdown("</div>", unsafe_allow_html=True)
 
     with right:
         st.markdown('<div class="card">', unsafe_allow_html=True)
         st.subheader("Top geral")
         tdf = pd.DataFrame(top_all)
-        st.dataframe(style_top_table(tdf), use_container_width=True, hide_index=True)
+        st.dataframe(tdf, use_container_width=True, hide_index=True)
 
         chart_df = tdf.copy()
         chart_df["n"] = chart_df["n"].map(lambda x: f"{int(x):02d}")
@@ -959,11 +978,10 @@ with tab_run:
     st.subheader("Geração de jogos")
     st.caption("A geração pesada só roda quando você clica em **Gerar jogos** na sidebar.")
 
-    if run_btn:
-        if seed_mode == "Fixar" and seed_error:
-            st.error("Corrija a seed fixa antes de gerar.")
-            st.stop()
-
+    result = None
+    if run_btn and seed_mode == "Fixar" and seed_error:
+        st.error("Corrija a seed fixa antes de gerar.")
+    elif run_btn:
         if seed_mode == "Fixar":
             seed_run = parse_seed_text(seed_text)
         else:
@@ -1074,7 +1092,11 @@ with tab_run:
                         st.info(f"Log salvo em: `{log_path}`")
                     except Exception as e:
                         st.warning(f"Falha ao salvar log: {e}")
+    else:
+        _last = st.session_state.get("last_run_key")
+        result = st.session_state["runs"].get(_last) if _last else None
 
+    if result is not None:
         st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
         st.markdown('<div class="grid">', unsafe_allow_html=True)
         icon_card("🧬", "Seed", str(result["seed"]), "Reproduzível")
@@ -1108,7 +1130,7 @@ with tab_run:
             file_name=f"canhoto_visual_megasena_{result['seed']}.pdf",
             mime="application/pdf",
             use_container_width=True,
-            key=f"dl_canhoto_run_{result['seed']}",
+            key=f"dl_canhoto_run_{result['run_key']}",
         )
 
     else:
@@ -1190,7 +1212,7 @@ with tab_check:
             icon_card("🧮", "Score (log-prob.)", f"{score:.4f}", "Quanto maior, mais alinhado aos pesos atuais")
             icon_card("➗", "Soma das dezenas", str(ev["soma"]), "")
             icon_card("🔢", "Ímpares / Pares", f"{ev['impares']} / {ev['pares']}", "")
-            icon_card("📶", "Maior sequência", str(ev["max_seq"]), "números consecutivos")
+            icon_card("📶", "Maior sequência", str(ev["max_seq"] + 1 if ev["max_seq"] else 0), "números seguidos")
             st.markdown('</div>', unsafe_allow_html=True)
 
             st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
@@ -1233,53 +1255,51 @@ with tab_report:
     runs = st.session_state.get("runs", {})
     if not last_key or last_key not in runs:
         st.info("Rode uma geração na aba **Jogos** para criar o relatório.")
-        st.markdown("</div>", unsafe_allow_html=True)
-        st.stop()
+    else:
+        result = runs[last_key]
+        bullets = build_exec_summary(result)
 
-    result = runs[last_key]
-    bullets = build_exec_summary(result)
+        st.markdown("### 🧾 Resumo executivo (automático)")
+        for b in bullets:
+            st.markdown(f"- {b}")
 
-    st.markdown("### 🧾 Resumo executivo (automático)")
-    for b in bullets:
-        st.markdown(f"- {b}")
+        st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
 
-    st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
+        st.markdown("### 🎟️ Canhoto (estilo app) — PDF")
+        canhoto_pdf = build_canhoto_pdf_visual_only_picks(result)
+        st.download_button(
+            "🎟️ Baixar canhoto (PDF estilo app)",
+            data=canhoto_pdf,
+            file_name=f"canhoto_visual_megasena_{result['seed']}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+            key=f"dl_canhoto_report_{result['run_key']}",
+        )
 
-    st.markdown("### 🎟️ Canhoto (estilo app) — PDF")
-    canhoto_pdf = build_canhoto_pdf_visual_only_picks(result)
-    st.download_button(
-        "🎟️ Baixar canhoto (PDF estilo app)",
-        data=canhoto_pdf,
-        file_name=f"canhoto_visual_megasena_{result['seed']}.pdf",
-        mime="application/pdf",
-        use_container_width=True,
-        key=f"dl_canhoto_report_{result['seed']}",
-    )
+        st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
 
-    st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
+        st.markdown("### 🧾 Relatório (copiar/colar)")
+        report_text = build_report_text(result)
+        st.text_area("Relatório pronto", report_text, height=420)
 
-    st.markdown("### 🧾 Relatório (copiar/colar)")
-    report_text = build_report_text(result)
-    st.text_area("Relatório pronto", report_text, height=420)
+        st.download_button(
+            "Baixar relatório (TXT)",
+            data=report_text.encode("utf-8"),
+            file_name=f"relatorio_megasena_{result['seed']}.txt",
+            mime="text/plain",
+            use_container_width=True,
+        )
 
-    st.download_button(
-        "Baixar relatório (TXT)",
-        data=report_text.encode("utf-8"),
-        file_name=f"relatorio_megasena_{result['seed']}.txt",
-        mime="text/plain",
-        use_container_width=True,
-    )
+        pdf_bytes = build_report_pdf(result)
+        st.download_button(
+            "📄 Baixar relatório em PDF (texto)",
+            data=pdf_bytes,
+            file_name=f"relatorio_megasena_{result['seed']}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+        )
 
-    pdf_bytes = build_report_pdf(result)
-    st.download_button(
-        "📄 Baixar relatório em PDF (texto)",
-        data=pdf_bytes,
-        file_name=f"relatorio_megasena_{result['seed']}.pdf",
-        mime="application/pdf",
-        use_container_width=True,
-    )
-
-    st.caption("Para imprimir: ative **Modo compact** e use Ctrl+P no navegador.")
+        st.caption("Para imprimir: ative **Modo compact** e use Ctrl+P no navegador.")
     st.markdown("</div>", unsafe_allow_html=True)
 
 # =========================
@@ -1293,61 +1313,59 @@ with tab_export:
     runs = st.session_state.get("runs", {})
     if not last_key or last_key not in runs:
         st.info("Nenhum resultado para exportar ainda. Rode uma geração na aba **Jogos**.")
-        st.markdown("</div>", unsafe_allow_html=True)
-        st.stop()
+    else:
+        result = runs[last_key]
+        jogos_df = pd.DataFrame(result["games_coverage"], columns=[f"N{i}" for i in range(1, 7)])
 
-    result = runs[last_key]
-    jogos_df = pd.DataFrame(result["games_coverage"], columns=[f"N{i}" for i in range(1, 7)])
+        top_df = pd.DataFrame(
+            [
+                {"Jogo": fmt_nums(t["nums"]), "Score": round(float(t["score"]), 4), "Overlap com 20": f"{int(t['overlap_with_20'])}/6"}
+                for t in result["games_top"]
+            ]
+        ) if len(result["games_top"]) else pd.DataFrame(columns=["Jogo", "Score", "Overlap com 20"])
 
-    top_df = pd.DataFrame(
-        [
-            {"Jogo": fmt_nums(t["nums"]), "Score": round(float(t["score"]), 4), "Overlap com 20": f"{int(t['overlap_with_20'])}/6"}
-            for t in result["games_top"]
-        ]
-    ) if len(result["games_top"]) else pd.DataFrame(columns=["Jogo", "Score", "Overlap com 20"])
+        st.download_button(
+            "Baixar JSON do resultado",
+            data=json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8"),
+            file_name=f"megasena_result_{result['seed']}.json",
+            mime="application/json",
+            use_container_width=True,
+        )
 
-    st.download_button(
-        "Baixar JSON do resultado",
-        data=json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8"),
-        file_name=f"megasena_result_{result['seed']}.json",
-        mime="application/json",
-        use_container_width=True,
-    )
+        st.download_button(
+            "Baixar CSV (20 jogos)",
+            data=jogos_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"megasena_20_{result['seed']}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
 
-    st.download_button(
-        "Baixar CSV (20 jogos)",
-        data=jogos_df.to_csv(index=False).encode("utf-8"),
-        file_name=f"megasena_20_{result['seed']}.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
+        out = BytesIO()
+        with pd.ExcelWriter(out, engine="openpyxl") as writer:
+            jogos_df.to_excel(writer, sheet_name="20_Jogos", index=False)
+            top_df.to_excel(writer, sheet_name="Top", index=False)
+            pd.DataFrame(result["top_overall"]).to_excel(writer, sheet_name="Top_Geral", index=False)
 
-    out = BytesIO()
-    with pd.ExcelWriter(out, engine="openpyxl") as writer:
-        jogos_df.to_excel(writer, sheet_name="20_Jogos", index=False)
-        top_df.to_excel(writer, sheet_name="Top", index=False)
-        pd.DataFrame(result["top_overall"]).to_excel(writer, sheet_name="Top_Geral", index=False)
+            rows = []
+            for col in BOLAS_COLS:
+                for item in result["top_position"][col]:
+                    rows.append({"posicao": col, **item})
+            pd.DataFrame(rows).to_excel(writer, sheet_name="Top_Posicao", index=False)
 
-        rows = []
-        for col in BOLAS_COLS:
-            for item in result["top_position"][col]:
-                rows.append({"posicao": col, **item})
-        pd.DataFrame(rows).to_excel(writer, sheet_name="Top_Posicao", index=False)
+            pd.DataFrame([result["coverage_metrics_20"]]).to_excel(writer, sheet_name="Metricas_20", index=False)
+            pd.DataFrame([result["coverage_metrics_total"]]).to_excel(writer, sheet_name="Metricas_Total", index=False)
+            pd.json_normalize(result["params"]).to_excel(writer, sheet_name="Params", index=False)
 
-        pd.DataFrame([result["coverage_metrics_20"]]).to_excel(writer, sheet_name="Metricas_20", index=False)
-        pd.DataFrame([result["coverage_metrics_total"]]).to_excel(writer, sheet_name="Metricas_Total", index=False)
-        pd.json_normalize(result["params"]).to_excel(writer, sheet_name="Params", index=False)
+            report_text = build_report_text(result)
+            pd.DataFrame({"Relatorio": report_text.splitlines()}).to_excel(writer, sheet_name="Relatorio", index=False)
 
-        report_text = build_report_text(result)
-        pd.DataFrame({"Relatorio": report_text.splitlines()}).to_excel(writer, sheet_name="Relatorio", index=False)
-
-    st.download_button(
-        "Baixar Excel completo (abas)",
-        data=out.getvalue(),
-        file_name=f"megasena_{result['seed']}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True,
-    )
+        st.download_button(
+            "Baixar Excel completo (abas)",
+            data=out.getvalue(),
+            file_name=f"megasena_{result['seed']}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
 
     st.markdown("</div>", unsafe_allow_html=True)
 
