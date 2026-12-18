@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import secrets
 import hashlib
 from io import BytesIO
@@ -29,6 +30,8 @@ DEFAULT_EXCEL_PATH = "Mega-Sena.xlsx"
 DEFAULT_LOG_PATH = "megasena_geracoes.jsonl"
 
 BOLAS_COLS = ["Bola1", "Bola2", "Bola3", "Bola4", "Bola5", "Bola6"]
+MIN_NUMEROS_JOGO = 6   # aposta simples
+MAX_NUMEROS_JOGO = 20  # maior aposta permitida pela Mega-Sena
 DATA_COL = "Data do Sorteio"
 
 
@@ -64,6 +67,31 @@ def normalize_weights(wf, wr):
         wf = wf / s
         wr = 1.0 - wf
     return wf, wr
+
+def apostas_equivalentes(k: int) -> int:
+    """Um jogo com k números equivale a C(k, 6) apostas simples."""
+    return math.comb(int(k), 6)
+
+def chance_sena(k: int) -> float:
+    """'1 em X' para acertar a sena com um jogo de k números."""
+    return math.comb(60, 6) / apostas_equivalentes(k)
+
+def default_rules(k: int, n_games: int = 20) -> dict:
+    """
+    Padrões das regras proporcionais ao tamanho do jogo. Para k=6 reproduzem os
+    valores originais (2–4 ímpares, até 3 seguidos, até 3 por faixa, extras com
+    até 4 em comum e cada número no máximo 3 vezes).
+    """
+    k = int(k)
+    lo = round(k / 3)
+    return {
+        "min_impares": lo,
+        "max_impares": k - lo,
+        "max_seguidos": 3 + (k - 6) // 3,
+        "max_por_dezena": min(10, math.ceil(k / 6) + 2),
+        "max_overlap": round(2 * k / 3),
+        "max_count_total": math.ceil(n_games * k / 60) + 1,
+    }
 
 def make_key(seed_run, excel_sha, params: dict):
     base = json.dumps({"seed": seed_run, "sha": excel_sha, "params": params}, sort_keys=True).encode("utf-8")
@@ -224,7 +252,7 @@ def is_good_game(nums, min_impares, max_impares, max_consecutivos, max_por_dezen
 
 def evaluate_game_detailed(nums, min_impares, max_impares, max_consecutivos, max_por_dezena):
     """
-    Verifica um jogo (6 dezenas) contra as heurísticas configuradas,
+    Verifica um jogo (6 a 20 dezenas) contra as heurísticas configuradas,
     retornando o veredito geral + o detalhamento de cada critério.
     """
     nums_sorted = sorted(int(n) for n in nums)
@@ -282,17 +310,24 @@ def get_number_stats(df: pd.DataFrame, nums):
     return stats
 
 
-def check_historical_match(df: pd.DataFrame, nums):
-    """Verifica se essa combinação exata (mesmas 6 dezenas) já saiu no histórico."""
-    target = frozenset(int(n) for n in nums)
-    bolas = df[BOLAS_COLS].to_numpy()
-    for i, row in enumerate(bolas):
-        if frozenset(int(x) for x in row) == target:
-            info = {"index": int(i)}
-            if DATA_COL in df.columns and pd.notna(df.iloc[i][DATA_COL]):
-                info["data"] = df.iloc[i][DATA_COL]
-            return True, info
-    return False, None
+def historical_hits(df: pd.DataFrame, nums) -> dict:
+    """
+    Quantos sorteios do histórico este jogo teria acertado com 4 (quadra),
+    5 (quina) ou 6 (sena) números. Funciona para jogos de 6 a 20 números.
+    """
+    bet = np.zeros(61, dtype=bool)
+    bet[[int(n) for n in nums]] = True
+    hits = bet[df[BOLAS_COLS].to_numpy()].sum(axis=1)
+    sena_idx = np.flatnonzero(hits == 6)
+    datas = []
+    if DATA_COL in df.columns:
+        datas = [df.iloc[i][DATA_COL] for i in sena_idx if pd.notna(df.iloc[i][DATA_COL])]
+    return {
+        "quadra": int((hits == 4).sum()),
+        "quina": int((hits == 5).sum()),
+        "sena": int(len(sena_idx)),
+        "datas_sena": datas,
+    }
 
 
 # =========================
@@ -311,6 +346,7 @@ def generate_pool_with_progress(
     heur_max_consecutivos,
     heur_max_por_dezena,
     progress_cb=None,
+    k: int = 6,
 ):
     rng = np.random.default_rng(seed_run)
     seen = set()
@@ -322,7 +358,7 @@ def generate_pool_with_progress(
 
     while len(pool) < pool_size and tries < hard_limit:
         tries += 1
-        nums = tuple(sorted(map(int, rng.choice(np.arange(1, 61), size=6, replace=False, p=p[1:]))))
+        nums = tuple(sorted(map(int, rng.choice(np.arange(1, 61), size=int(k), replace=False, p=p[1:]))))
         if nums in seen:
             if progress_cb and tries % step == 0:
                 progress_cb(tries, hard_limit, len(pool))
@@ -480,9 +516,17 @@ def build_exec_summary(result: dict) -> list[str]:
     mt = result["coverage_metrics_total"]
     n_main = len(result["games_coverage"])
     n_extra = len(result["games_top"])
+    k = int(params.get("numeros_por_jogo", 6))
 
     bullets = []
     bullets.append(f"Gerado em **{fmt_when(result['timestamp_sp'])}** (horário de Brasília).")
+    if k == 6:
+        bullets.append(f"Jogos simples de **6 números**: chance de acertar a sena de 1 em **{fmt_int(chance_sena(6))}** por jogo.")
+    else:
+        bullets.append(
+            f"Cada jogo tem **{k} números** — equivale a **{fmt_int(apostas_equivalentes(k))}** apostas simples; "
+            f"chance de acertar a sena de 1 em **{fmt_int(round(chance_sena(k)))}** por jogo."
+        )
     bullets.append(
         f"Código do resultado: **{seed_code(result['seed'])}**. "
         "Use-o em *Repetir pelo código* para gerar exatamente os mesmos jogos."
@@ -536,7 +580,7 @@ def build_report_text(result: dict) -> str:
     lines.append("Jogos extras (maior pontuação):")
     if result["games_top"]:
         for i, t in enumerate(result["games_top"], 1):
-            lines.append(f"Extra {i}: {fmt_nums(t['nums'])} | pontuação={t['score']:.4f} | em comum com outro jogo: até {t['overlap_with_20']}/6")
+            lines.append(f"Extra {i}: {fmt_nums(t['nums'])} | pontuação={t['score']:.4f} | em comum com outro jogo: até {t['overlap_with_20']}/{len(t['nums'])}")
     else:
         lines.append("[Nenhum jogo extra]")
     lines.append("")
@@ -698,25 +742,35 @@ def build_canhoto_pdf_visual_only_picks(
 
     def draw_picks_balls(x0, y0, w, h, nums):
         """
-        Desenha apenas as dezenas do jogo (6 bolinhas) com tamanho controlado.
+        Desenha as dezenas do jogo (6 a 20 bolinhas) em até 2 linhas de 10.
+        Para 6 dezenas o desenho é o mesmo de antes (uma linha, raio 5–8 mm).
         """
         nums = sorted([int(n) for n in nums])
+        k = len(nums)
+        per_row = min(k, 10)
+        n_rows = math.ceil(k / per_row)
 
-        # --- raio baseado no espaço horizontal, com limites (clamp) ---
-        # 6 bolinhas => 12 "raios" + 5 gaps (~0.9r cada)
-        target_r = (w / (6 * 2 + 5 * 0.9)) / 2
-        r = max(5.0 * mm, min(target_r, 8.0 * mm))  # 5mm <= r <= 8mm
+        # tamanho de referência: o mesmo das 6 bolinhas originais (~5 mm de raio)
+        r_ref = max(5.0 * mm, min((w / (6 * 2 + 5 * 0.9)) / 2, 8.0 * mm))
+        # limites de espaço: largura (per_row bolinhas + gaps de 0.9r) e altura acima da assinatura
+        r_w = w / (per_row * 2 + (per_row - 1) * 0.9)
+        r_h = (h - 10 * mm) / (n_rows * 2 + (n_rows - 1) * 0.6)
+        r = max(3.0 * mm, min(r_ref, r_w, r_h))
 
         gap = r * 0.9
-        total_w = 6 * (2 * r) + 5 * gap
-        start_x = x0 + (w - total_w) / 2 + r
-        cy = y0 + h / 2
-
-        font_size = max(12, min(18, int((r / mm) * 2)))  # ~12..18
+        vgap = r * 0.6
+        font_size = max(9, min(18, int((r / mm) * 2)))
         c.setFont("Helvetica-Bold", font_size)
 
+        grid_h = n_rows * 2 * r + (n_rows - 1) * vgap
+        top_cy = y0 + h / 2 + grid_h / 2 - r
+
         for i, n in enumerate(nums):
-            cx = start_x + i * (2 * r + gap)
+            row, col = divmod(i, per_row)
+            in_row = min(per_row, k - row * per_row)
+            row_w = in_row * (2 * r) + (in_row - 1) * gap
+            cx = x0 + (w - row_w) / 2 + r + col * (2 * r + gap)
+            cy = top_cy - row * (2 * r + vgap)
 
             c.setFillColor(GREEN)
             c.setStrokeColor(GREEN)
@@ -842,6 +896,7 @@ def inject_css(compact: bool):
       .game-row:nth-child(odd) {{ background: rgba(128,128,128,.05); }}
       .game-label {{ min-width: 72px; font-weight: 700; opacity: .8; font-size: .92rem; }}
       .balls {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+      .balls.rows10 {{ max-width: 472px; }}  /* 10 bolinhas de 40px + 9 gaps de 8px */
       .ball {{
         width: 40px; height: 40px; border-radius: 50%;
         display: inline-flex; align-items: center; justify-content: center;
@@ -889,7 +944,7 @@ def cards_row(cards):
     st.markdown(f'<div class="cards">{html}</div>', unsafe_allow_html=True)
 
 
-def balls_html(nums, kind: str = "", small: bool = False, captions=None) -> str:
+def balls_html(nums, kind: str = "", small: bool = False, captions=None, rows10: bool = False) -> str:
     cls = " ".join(x for x in ["ball", kind, "sm" if small else ""] if x)
     out = []
     for i, n in enumerate(nums):
@@ -897,21 +952,21 @@ def balls_html(nums, kind: str = "", small: bool = False, captions=None) -> str:
         if captions is not None:
             b = f'<span class="ball-cap">{b}<small>{captions[i]}</small></span>'
         out.append(b)
-    return '<div class="balls">' + "".join(out) + "</div>"
+    return f'<div class="balls{" rows10" if rows10 else ""}">' + "".join(out) + "</div>"
 
 
 def show_games(games, label: str, kind: str = ""):
     rows = "".join(
-        f'<div class="game-row"><span class="game-label">{label} {i:02d}</span>{balls_html(sorted(g), kind)}</div>'
+        f'<div class="game-row"><span class="game-label">{label} {i:02d}</span>{balls_html(sorted(g), kind, rows10=len(g) > 10)}</div>'
         for i, g in enumerate(games, 1)
     )
     st.markdown(f"<div>{rows}</div>", unsafe_allow_html=True)
 
 
-def random_score_sample(p, n: int = 20_000, seed: int = 7) -> np.ndarray:
-    """Pontuação de jogos totalmente aleatórios, para comparar com um jogo informado."""
+def random_score_sample(p, k: int = 6, n: int = 20_000, seed: int = 7) -> np.ndarray:
+    """Pontuação de jogos totalmente aleatórios (com k números), para comparar com um jogo informado."""
     rng = np.random.default_rng(seed)
-    picks = np.argpartition(rng.random((n, 60)), 6, axis=1)[:, :6] + 1
+    picks = np.argpartition(rng.random((n, 60)), int(k), axis=1)[:, : int(k)] + 1
     return np.log(np.clip(p[picks], 1e-12, 1.0)).sum(axis=1)
 
 
@@ -943,6 +998,21 @@ with st.sidebar:
         "Jogos extras", min_value=0, max_value=10, value=2, step=1,
         help="Jogos adicionais com a maior pontuação, sem repetir demais os números dos principais. Use 0 para desligar.",
     )
+    k_nums = int(st.select_slider(
+        "Números por jogo",
+        options=list(range(MIN_NUMEROS_JOGO, MAX_NUMEROS_JOGO + 1)),
+        value=6,
+        help="A Mega-Sena aceita apostas de 6 a 20 números. Quanto mais números, maior a chance — e maior o preço.",
+    ))
+    if k_nums == 6:
+        st.caption(f"Aposta simples • chance de sena: 1 em {fmt_int(chance_sena(6))}")
+    else:
+        st.caption(
+            f"Cada jogo vale **{fmt_int(apostas_equivalentes(k_nums))} apostas simples** "
+            f"(custa {fmt_int(apostas_equivalentes(k_nums))}× o preço da aposta simples) • "
+            f"chance de sena: 1 em {fmt_int(round(chance_sena(k_nums)))}"
+        )
+    rules0 = default_rules(k_nums, int(n_cobertura))
 
     seed_mode = st.radio(
         "Tipo de geração",
@@ -977,7 +1047,10 @@ with st.sidebar:
     st.session_state["compact"] = compact_toggle
 
     with st.expander("⚙️ Ajustes avançados"):
-        st.caption("Pode deixar como está. Mude apenas se quiser experimentar.")
+        st.caption(
+            "Pode deixar como está. Mude apenas se quiser experimentar. "
+            "Os valores sugeridos se ajustam à quantidade de números por jogo."
+        )
 
         st.markdown("**Como os números são escolhidos**")
         w_freq = st.slider(
@@ -994,14 +1067,15 @@ with st.sidebar:
         )
 
         st.markdown("**Equilíbrio de cada jogo**")
-        min_impares = st.number_input("Mínimo de números ímpares", 0, 6, 2, 1)
-        max_impares = st.number_input("Máximo de números ímpares", 0, 6, 4, 1)
+        # a chave inclui k: ao mudar a quantidade de números, os padrões são recalculados
+        min_impares = st.number_input("Mínimo de números ímpares", 0, k_nums, rules0["min_impares"], 1, key=f"min_impares_{k_nums}")
+        max_impares = st.number_input("Máximo de números ímpares", 0, k_nums, rules0["max_impares"], 1, key=f"max_impares_{k_nums}")
         max_seguidos = st.number_input(
-            "Máximo de números em sequência", 1, 6, 3, 1,
+            "Máximo de números em sequência", 1, k_nums, rules0["max_seguidos"], 1, key=f"max_seguidos_{k_nums}",
             help="Ex.: 10-11-12 são 3 números em sequência. Use 1 para não permitir nenhum número seguido.",
         )
         max_por_dezena = st.number_input(
-            "Máximo de números na mesma faixa", 1, 6, 3, 1,
+            "Máximo de números na mesma faixa", 1, 10, rules0["max_por_dezena"], 1, key=f"max_por_dezena_{k_nums}",
             help="Faixas: 01–10, 11–20, 21–30, 31–40, 41–50, 51–60.",
         )
 
@@ -1011,11 +1085,12 @@ with st.sidebar:
             help="Quanto maior, mais os jogos principais se espalham pelos 60 números.",
         )
         max_overlap = st.number_input(
-            "Números em comum permitidos (jogos extras)", 0, 6, 4, 1,
+            "Números em comum permitidos (jogos extras)", 0, k_nums, rules0["max_overlap"], 1, key=f"max_overlap_{k_nums}",
             help="Um jogo extra pode ter no máximo esta quantidade de números iguais a qualquer outro jogo.",
         )
         max_count_total = st.number_input(
-            "Vezes que um número pode aparecer no total", 1, 10, 3, 1,
+            "Vezes que um número pode aparecer no total", 1, 100, rules0["max_count_total"], 1,
+            key=f"max_count_total_{k_nums}_{int(n_cobertura)}",
             help="Limite de repetições de um mesmo número somando jogos principais e extras.",
         )
         dont_increase_peak = st.toggle(
@@ -1135,6 +1210,7 @@ with tab_run:
             "scan_top": int(scan_top),
             "n_cobertura": int(n_cobertura),
             "n_top": int(n_top),
+            "numeros_por_jogo": int(k_nums),
             "recency_lambda": float(recency_lambda),
             "w_freq": float(w_freq_n),
             "w_recency": float(w_recency_n),
@@ -1178,6 +1254,7 @@ with tab_run:
                     heur_max_consecutivos=int(max_consecutivos),
                     heur_max_por_dezena=int(max_por_dezena),
                     progress_cb=progress_cb,
+                    k=int(k_nums),
                 )
 
                 st.write("🧩 Escolhendo a melhor combinação de jogos…")
@@ -1229,9 +1306,12 @@ with tab_run:
 
     if result is not None:
         m20 = result["coverage_metrics_20"]
+        k_res = int(result["params"].get("numeros_por_jogo", 6))
+        n_jogos = len(result["games_coverage"]) + len(result["games_top"])
         cards_row([
-            ("🎟️", "Jogos gerados", str(len(result["games_coverage"]) + len(result["games_top"])),
-             f"{len(result['games_coverage'])} principais + {len(result['games_top'])} extras"),
+            ("🎟️", "Jogos gerados", str(n_jogos),
+             f"{len(result['games_coverage'])} principais + {len(result['games_top'])} extras • {k_res} números cada"
+             + ("" if k_res == 6 else f" ({fmt_int(n_jogos * apostas_equivalentes(k_res))} apostas simples no total)")),
             ("🔢", "Números diferentes usados", f"{m20['distinct']} de 60",
              f"nenhum aparece mais de {m20['peak']}×"),
             ("🔍", "Jogos analisados", fmt_int(result["pool_len"]), "candidatos equilibrados"),
@@ -1297,7 +1377,8 @@ with tab_stats:
          df[DATA_COL].min().strftime("%d/%m/%Y") if DATA_COL in df.columns and df[DATA_COL].notna().any() else "—", ""),
         ("📅", "Último sorteio",
          df[DATA_COL].max().strftime("%d/%m/%Y") if DATA_COL in df.columns and df[DATA_COL].notna().any() else "—", ""),
-        ("🎯", "Chance de acertar a sena", "1 em 50.063.860", "com uma aposta simples de 6 números"),
+        ("🎯", "Chance de acertar a sena", f"1 em {fmt_int(round(chance_sena(k_nums)))}",
+         "com uma aposta simples de 6 números" if k_nums == 6 else f"com um jogo de {k_nums} números"),
     ])
 
     st.markdown("#### 🗓️ Último sorteio do arquivo")
@@ -1334,55 +1415,74 @@ with tab_stats:
 # =========================
 with tab_check:
     st.markdown("#### 🔍 Conferir um jogo")
-    st.caption("Escolha 6 números e veja se o jogo é equilibrado, como ele se compara a jogos aleatórios e se já foi sorteado.")
+    st.caption(
+        f"Escolha de {MIN_NUMEROS_JOGO} a {MAX_NUMEROS_JOGO} números e veja se o jogo é equilibrado, "
+        "como ele se compara a jogos aleatórios e quantas vezes teria acertado no histórico."
+    )
 
     escolhidos = st.multiselect(
-        "Seus 6 números",
+        "Seus números",
         options=list(range(1, 61)),
         format_func=lambda n: f"{n:02d}",
-        max_selections=6,
+        max_selections=MAX_NUMEROS_JOGO,
         placeholder="Clique e escolha os números",
         key="check_nums_select",
     )
-    check_btn = st.button("Conferir jogo", type="primary", disabled=len(escolhidos) != 6)
-    if len(escolhidos) != 6:
-        st.caption(f"Selecionados: {len(escolhidos)} de 6.")
+    n_sel = len(escolhidos)
+    sel_ok = MIN_NUMEROS_JOGO <= n_sel <= MAX_NUMEROS_JOGO
+    check_btn = st.button("Conferir jogo", type="primary", disabled=not sel_ok)
+    if not sel_ok:
+        st.caption(f"Selecionados: {n_sel}. Escolha pelo menos {MIN_NUMEROS_JOGO}.")
+    elif n_sel > 6:
+        st.caption(f"{n_sel} números = {fmt_int(apostas_equivalentes(n_sel))} apostas simples.")
 
-    if check_btn and len(escolhidos) == 6:
+    if check_btn and sel_ok:
         nums_parsed = sorted(int(n) for n in escolhidos)
+        k_chk = len(nums_parsed)
         w_freq_n, w_recency_n = normalize_weights(w_freq, w_recency)
         p = build_weights(df, w_freq=w_freq_n, w_recency=w_recency_n, recency_lambda=float(recency_lambda))
         score = game_score(nums_parsed, p)
-        better_than = float((random_score_sample(p) < score).mean() * 100)
+        better_than = float((random_score_sample(p, k=k_chk) < score).mean() * 100)
 
-        ev = evaluate_game_detailed(
-            nums_parsed,
-            min_impares=int(min_impares),
-            max_impares=int(max_impares),
-            max_consecutivos=int(max_consecutivos),
-            max_por_dezena=int(max_por_dezena),
-        )
-        ja_saiu, info_saiu = check_historical_match(df, nums_parsed)
+        # regras da barra lateral valem para jogos do mesmo tamanho; para outros, usa os padrões do tamanho
+        if k_chk == k_nums:
+            r_chk = {"min_impares": int(min_impares), "max_impares": int(max_impares),
+                     "max_consecutivos": int(max_consecutivos), "max_por_dezena": int(max_por_dezena)}
+        else:
+            d = default_rules(k_chk)
+            r_chk = {"min_impares": d["min_impares"], "max_impares": d["max_impares"],
+                     "max_consecutivos": d["max_seguidos"] - 1, "max_por_dezena": d["max_por_dezena"]}
+        ev = evaluate_game_detailed(nums_parsed, **r_chk)
+        hits = historical_hits(df, nums_parsed)
 
-        st.markdown(balls_html(ev["nums"]), unsafe_allow_html=True)
+        st.markdown(balls_html(ev["nums"], rows10=len(ev["nums"]) > 10), unsafe_allow_html=True)
         st.write("")
         if ev["aprovado"]:
             st.success("✅ Jogo equilibrado: passa em todos os filtros configurados.")
         else:
             st.warning("⚠️ Este jogo foge do equilíbrio configurado em pelo menos um ponto (veja abaixo).")
 
-        if ja_saiu:
-            data_txt = ""
-            if info_saiu and "data" in info_saiu:
-                data_txt = f" em {info_saiu['data'].strftime('%d/%m/%Y')}"
-            st.info(f"📌 Essa combinação exata já foi sorteada{data_txt}.")
-        else:
-            st.caption("Essa combinação exata nunca foi sorteada no histórico do arquivo.")
+        if k_chk != k_nums:
+            st.caption(f"Jogo de {k_chk} números: usando as regras sugeridas para esse tamanho (a barra lateral está em {k_nums}).")
+
+        if hits["sena"]:
+            datas = ", ".join(d.strftime("%d/%m/%Y") for d in hits["datas_sena"][:5])
+            st.info(f"📌 Este jogo teria acertado a **sena {hits['sena']}×** no histórico" + (f" ({datas})." if datas else "."))
+
+        st.markdown("##### Se você tivesse jogado estes números em todos os sorteios do arquivo")
+        cards_row([
+            ("🏆", "Sena (6 acertos)", f"{hits['sena']}×", ""),
+            ("🥈", "Quina (5 acertos)", f"{hits['quina']}×", ""),
+            ("🥉", "Quadra (4 acertos)", f"{hits['quadra']}×", ""),
+            ("🗂️", "Sorteios conferidos", fmt_int(len(df)), ""),
+        ])
 
         cards_row([
             ("📊", "Comparado a jogos aleatórios", f"{better_than:.0f}%",
              "dos jogos aleatórios têm pontuação menor"),
-            ("➕", "Soma dos números", str(ev["soma"]), f"média dos sorteios: {df[BOLAS_COLS].sum(axis=1).mean():.0f}"),
+            ("➕", "Soma dos números", str(ev["soma"]),
+             f"média dos sorteios: {df[BOLAS_COLS].sum(axis=1).mean():.0f}" if k_chk == 6
+             else f"média esperada para {k_chk} números: {k_chk * 30.5:.0f}"),
             ("⚖️", "Ímpares / pares", f"{ev['impares']} / {ev['pares']}", ""),
             ("🔗", "Maior sequência", str(ev["max_seq"] + 1) if ev["max_seq"] else "—",
              "números seguidos" if ev["max_seq"] else "nenhum número seguido"),
@@ -1462,7 +1562,8 @@ with tab_export:
         st.info("Nenhum jogo gerado ainda. Clique em **🎲 Gerar meus jogos** na barra lateral.")
     else:
         result = runs[last_key]
-        dez_cols = [f"Dezena {i}" for i in range(1, 7)]
+        k_res = int(result["params"].get("numeros_por_jogo", 6))
+        dez_cols = [f"Dezena {i}" for i in range(1, k_res + 1)]
         jogos_df = pd.DataFrame([sorted(g) for g in result["games_coverage"]], columns=dez_cols)
         jogos_df.insert(0, "Jogo", [f"Jogo {i:02d}" for i in range(1, len(jogos_df) + 1)])
         extras_df = pd.DataFrame(
