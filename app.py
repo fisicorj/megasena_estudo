@@ -237,21 +237,21 @@ def evaluate_game_detailed(nums, min_impares, max_impares, max_consecutivos, max
 
     checks = [
         {
-            "criterio": "Nº de ímpares/pares",
+            "criterio": "Ímpares e pares",
             "valor": f"{odd} ímpares / {even} pares",
-            "limite": f"entre {min_impares} e {max_impares} ímpares",
+            "limite": f"de {min_impares} a {max_impares} ímpares",
             "ok": min_impares <= odd <= max_impares,
         },
         {
-            "criterio": "Sequência consecutiva",
-            "valor": f"{max_seq} par(es) encadeado(s) = {max_seq + 1 if max_seq else 0} números seguidos",
-            "limite": f"máx. {max_consecutivos}",
+            "criterio": "Números seguidos",
+            "valor": f"{max_seq + 1 if max_seq else 1} em sequência" if max_seq else "nenhuma sequência",
+            "limite": f"até {max_consecutivos + 1} em sequência",
             "ok": max_seq <= max_consecutivos,
         },
         {
-            "criterio": "Concentração por dezena (grupos de 10)",
-            "valor": f"máx. {max_group_count} número(s) na mesma dezena",
-            "limite": f"máx. {max_por_dezena}",
+            "criterio": "Números na mesma faixa (1–10, 11–20…)",
+            "valor": f"até {max_group_count} na mesma faixa",
+            "limite": f"até {max_por_dezena}",
             "ok": max_group_count <= max_por_dezena,
         },
     ]
@@ -460,28 +460,59 @@ def coverage_metrics(used_counts: Counter):
         "most_common": [{"n": int(n), "count": int(c)} for n, c in mc],
     }
 
+def seed_code(seed) -> str:
+    """Código curto (hex) para o usuário repetir uma geração."""
+    return f"0x{int(seed):X}"
+
+def fmt_when(ts_iso: str) -> str:
+    try:
+        return datetime.fromisoformat(ts_iso).strftime("%d/%m/%Y às %H:%M")
+    except Exception:
+        return ts_iso
+
+def fmt_int(n) -> str:
+    return f"{int(n):,}".replace(",", ".")
+
 def build_exec_summary(result: dict) -> list[str]:
+    """Resumo em linguagem simples (usado na tela, no TXT e no PDF)."""
     params = result["params"]
     m20 = result["coverage_metrics_20"]
     mt = result["coverage_metrics_total"]
+    n_main = len(result["games_coverage"])
+    n_extra = len(result["games_top"])
 
     bullets = []
-    bullets.append(f"Execução em **{result['timestamp_sp']}** com seed **{result['seed']}** (reprodutível).")
-    bullets.append(f"Base: **{result['rows']}** sorteios válidos • Arquivo **{result['excel_name']}** (SHA256 `{result['excel_sha256'][:12]}…`).")
-    bullets.append(f"Pool válido: **{result['pool_len']:,}** jogos (tentativas: {result['pool_tries']:,}).")
-    bullets.append(f"Cobertura: **{len(result['games_coverage'])}** jogos • **{m20['distinct']}** números distintos • peak = **{m20['peak']}**.")
-
+    bullets.append(f"Gerado em **{fmt_when(result['timestamp_sp'])}** (horário de Brasília).")
+    bullets.append(
+        f"Código do resultado: **{seed_code(result['seed'])}**. "
+        "Use-o em *Repetir pelo código* para gerar exatamente os mesmos jogos."
+    )
+    bullets.append(f"Baseado em **{fmt_int(result['rows'])}** sorteios do arquivo **{result['excel_name']}**.")
+    bullets.append(
+        f"Foram analisados **{fmt_int(result['pool_len'])}** jogos candidatos; "
+        f"os **{n_main}** jogos principais usam **{m20['distinct']}** dos 60 números, "
+        f"e nenhum número aparece mais de **{m20['peak']}** vezes."
+    )
     if params["n_top"] > 0:
-        bullets.append(f"TOP: **{len(result['games_top'])}** jogos adicionais (overlap ≤ {params['top_rules']['max_overlap']}, máx/num ≤ {params['top_rules']['max_count_total']}).")
+        if n_extra:
+            bullets.append(
+                f"**{n_extra}** jogo(s) extra(s) com a maior pontuação, sem repetir mais de "
+                f"**{params['top_rules']['max_overlap']}** números de nenhum outro jogo."
+            )
+        else:
+            bullets.append("Nenhum jogo extra atendeu às regras de variedade (veja os *Ajustes avançados*).")
     else:
-        bullets.append("TOP: desativado (N_TOP = 0).")
+        bullets.append("Jogos extras: desligados.")
 
-    bullets.append(f"Config: pesos freq={params['w_freq']:.2f} / recência={params['w_recency']:.2f} (λ={params['recency_lambda']:.3f}) • β={params['cover_beta']:.2f}.")
-    bullets.append(f"Após TOP: distintos = **{mt['distinct']}** • peak total = **{mt['peak']}**.")
-
+    bullets.append(
+        f"Peso para números que mais saíram: **{params['w_freq'] * 100:.0f}%** • "
+        f"para números que saíram recentemente: **{params['w_recency'] * 100:.0f}%**."
+    )
     if m20["most_common"]:
-        top_used = ", ".join([f"{x['n']:02d}×{x['count']}" for x in m20["most_common"][:5]])
-        bullets.append(f"Números mais usados (20 jogos): {top_used}.")
+        top_used = ", ".join([f"{x['n']:02d} ({x['count']}×)" for x in m20["most_common"][:5]])
+        bullets.append(f"Números que mais aparecem nos seus jogos: {top_used}.")
+    if n_extra:
+        bullets.append(f"Somando os extras: **{mt['distinct']}** números diferentes, máximo de **{mt['peak']}** repetições.")
 
     return bullets
 
@@ -490,29 +521,32 @@ def build_report_text(result: dict) -> str:
     lines.append("RELATÓRIO — GERAÇÃO DE JOGOS (MEGA-SENA)")
     lines.append("=" * 48)
     lines.append(f"Data/Hora (SP): {result['timestamp_sp']}")
-    lines.append(f"Seed: {result['seed']}")
+    lines.append(f"Código do resultado: {seed_code(result['seed'])}  (seed {result['seed']})")
     lines.append(f"Arquivo: {result['excel_name']} | SHA256: {result['excel_sha256']}")
     lines.append(f"Sorteios válidos: {result['rows']}")
     lines.append("")
-    lines.append("Resumo executivo:")
+    lines.append("Resumo:")
     for b in build_exec_summary(result):
-        lines.append(f"- {b}")
+        lines.append(f"- {b.replace('**', '').replace('*', '')}")
     lines.append("")
-    lines.append("Jogos com cobertura:")
+    lines.append("Jogos principais:")
     for i, g in enumerate(result["games_coverage"], 1):
-        lines.append(f"{i:02d}: {fmt_nums(g)}")
+        lines.append(f"Jogo {i:02d}: {fmt_nums(g)}")
     lines.append("")
-    lines.append("TOP (sem estragar cobertura):")
+    lines.append("Jogos extras (maior pontuação):")
     if result["games_top"]:
         for i, t in enumerate(result["games_top"], 1):
-            lines.append(f"TOP {i}: {fmt_nums(t['nums'])} | score={t['score']:.4f} | overlap={t['overlap_with_20']}/6")
+            lines.append(f"Extra {i}: {fmt_nums(t['nums'])} | pontuação={t['score']:.4f} | em comum com outro jogo: até {t['overlap_with_20']}/6")
     else:
-        lines.append("[Sem TOP adicional]")
+        lines.append("[Nenhum jogo extra]")
     lines.append("")
-    lines.append("Métricas (20 jogos):")
+    lines.append("=" * 48)
+    lines.append("DETALHES TÉCNICOS")
+    lines.append("")
+    lines.append("Métricas (jogos principais):")
     lines.append(json.dumps(result["coverage_metrics_20"], ensure_ascii=False, indent=2))
     lines.append("")
-    lines.append("Métricas (total):")
+    lines.append("Métricas (com extras):")
     lines.append(json.dumps(result["coverage_metrics_total"], ensure_ascii=False, indent=2))
     lines.append("")
     lines.append("Parâmetros:")
@@ -528,6 +562,7 @@ def md_to_rl(text: str) -> str:
     t = xml_escape(text)
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
     t = re.sub(r"`(.+?)`", r'<font name="Courier">\1</font>', t)
+    t = re.sub(r"\*(.+?)\*", r"<i>\1</i>", t)
     return t
 
 def build_report_pdf(result: dict) -> bytes:
@@ -551,11 +586,11 @@ def build_report_pdf(result: dict) -> bytes:
     story = []
     story.append(Paragraph("Relatório – Geração de Jogos (Mega-Sena)", styles["TitleBig"]))
     story.append(Paragraph(f"Data/Hora (SP): {result['timestamp_sp']}", styles["Small"]))
-    story.append(Paragraph(f"Seed: {result['seed']}", styles["Small"]))
+    story.append(Paragraph(f"Código do resultado: {seed_code(result['seed'])}", styles["Small"]))
     story.append(Paragraph(f"Arquivo: {xml_escape(str(result['excel_name']))}<br/>SHA256: {result['excel_sha256']}", styles["Small"]))
     story.append(Spacer(1, 12))
 
-    story.append(Paragraph("<b>Resumo executivo</b>", styles["Heading2"]))
+    story.append(Paragraph("<b>Resumo</b>", styles["Heading2"]))
     bullets = build_exec_summary(result)
     story.append(
         ListFlowable(
@@ -567,29 +602,28 @@ def build_report_pdf(result: dict) -> bytes:
     )
     story.append(Spacer(1, 14))
 
-    story.append(Paragraph("<b>Jogos com cobertura</b>", styles["Heading2"]))
+    story.append(Paragraph("<b>Jogos principais</b>", styles["Heading2"]))
     for i, g in enumerate(result["games_coverage"], 1):
-        story.append(Paragraph(f"{i:02d}: {fmt_nums(g)}", styles["Mono"]))
+        story.append(Paragraph(f"Jogo {i:02d}:  {fmt_nums(g)}", styles["Mono"]))
     story.append(Spacer(1, 14))
 
-    story.append(Paragraph("<b>Jogos TOP</b>", styles["Heading2"]))
+    story.append(Paragraph("<b>Jogos extras (maior pontuação)</b>", styles["Heading2"]))
     if result["games_top"]:
         for i, t in enumerate(result["games_top"], 1):
             story.append(
                 Paragraph(
-                    f"TOP {i}: {fmt_nums(t['nums'])} "
-                    f"(score={t['score']:.4f}, overlap={t['overlap_with_20']}/6)",
+                    f"Extra {i}: {fmt_nums(t['nums'])}",
                     styles["Mono"],
                 )
             )
     else:
-        story.append(Paragraph("Nenhum jogo TOP adicional respeitou as restrições.", styles["Normal"]))
+        story.append(Paragraph("Nenhum jogo extra atendeu às regras de variedade.", styles["Normal"]))
 
     story.append(Spacer(1, 14))
-    story.append(Paragraph("<b>Métricas (20 jogos)</b>", styles["Heading2"]))
+    story.append(Paragraph("<b>Detalhes técnicos — jogos principais</b>", styles["Heading2"]))
     story.append(Preformatted(json.dumps(result["coverage_metrics_20"], ensure_ascii=False, indent=2), styles["Mono"]))
     story.append(Spacer(1, 10))
-    story.append(Paragraph("<b>Métricas (total)</b>", styles["Heading2"]))
+    story.append(Paragraph("<b>Detalhes técnicos — com extras</b>", styles["Heading2"]))
     story.append(Preformatted(json.dumps(result["coverage_metrics_total"], ensure_ascii=False, indent=2), styles["Mono"]))
 
     doc.build(story)
@@ -716,11 +750,11 @@ def build_canhoto_pdf_visual_only_picks(
         draw_picks_balls(margin + inner_pad, balls_bottom, balls_w, balls_h, nums)
 
     # listas
-    cobertura = [(i + 1, "COBERTURA", g) for i, g in enumerate(result.get("games_coverage", []))]
+    cobertura = [(i + 1, "JOGO", g) for i, g in enumerate(result.get("games_coverage", []))]
     top2 = []
     if result.get("games_top"):
         for i, t in enumerate(result["games_top"], 1):
-            top2.append((i, f"TOP {i}", t["nums"]))
+            top2.append((i, f"EXTRA {i}", t["nums"]))
 
     def render_list(items, kind, page_title=None):
         per_page = 2
@@ -755,7 +789,7 @@ def build_canhoto_pdf_visual_only_picks(
     # TOP separado
     if top2:
         c.showPage()
-        render_list(top2, kind="TOP", page_title=f"TOP {len(top2)} (separado)")
+        render_list(top2, kind="TOP", page_title=f"Jogos extras ({len(top2)})")
 
     c.save()
     pdf = buf.getvalue()
@@ -766,168 +800,311 @@ def build_canhoto_pdf_visual_only_picks(
 # =========================
 # UI (visual)
 # =========================
+GREEN = "#1f9d55"
+GREEN_DARK = "#157a42"
+GOLD = "#d4a017"
+
+
 def inject_css(compact: bool):
-    base = """
+    base = f"""
     <style>
-      .block-container { padding-top: 1.1rem; padding-bottom: 2.5rem; }
-      .stTabs [data-baseweb="tab-list"] { gap: 8px; }
-      .stTabs [data-baseweb="tab"] { padding: 10px 14px; border-radius: 12px; }
-      .muted { opacity: .75; }
-      .card {
-        border: 1px solid rgba(255,255,255,0.10);
-        background: rgba(255,255,255,0.03);
-        border-radius: 16px;
-        padding: 14px 16px;
-      }
-      .card-title { font-size: 0.9rem; opacity: .85; margin-bottom: 6px; }
-      .card-value { font-size: 1.35rem; font-weight: 750; line-height: 1.2; }
-      .card-sub { font-size: 0.85rem; opacity: .78; margin-top: 6px; }
-      .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-      @media (max-width: 1100px) { .grid { grid-template-columns: repeat(2, 1fr); } }
-      @media (max-width: 600px) { .grid { grid-template-columns: repeat(1, 1fr); } }
-      code { border-radius: 8px; padding: 2px 6px; }
-      .hr { height: 1px; background: rgba(255,255,255,0.08); margin: 12px 0; }
+      .block-container {{ padding-top: 3.2rem; padding-bottom: 3rem; }}
+      .stTabs [data-baseweb="tab-list"] {{ gap: 6px; flex-wrap: wrap; }}
+      .stTabs [data-baseweb="tab"] {{ padding: 8px 14px; border-radius: 10px; font-weight: 600; }}
+      .muted {{ opacity: .72; }}
+
+      .hero {{
+        border-radius: 18px; padding: 22px 26px; margin-bottom: 14px;
+        background: linear-gradient(120deg, {GREEN_DARK} 0%, {GREEN} 60%, #35c06f 100%);
+        color: #fff;
+      }}
+      .hero h1 {{ color: #fff; font-size: 1.9rem; margin: 0 0 4px 0; padding: 0; }}
+      .hero p {{ margin: 0; opacity: .92; font-size: 1.02rem; }}
+
+      .cards {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 6px 0 14px 0; }}
+      @media (max-width: 1100px) {{ .cards {{ grid-template-columns: repeat(2, 1fr); }} }}
+      @media (max-width: 600px)  {{ .cards {{ grid-template-columns: 1fr; }} }}
+      .card {{
+        border: 1px solid rgba(128,128,128,.25);
+        background: rgba(128,128,128,.06);
+        border-radius: 14px; padding: 12px 16px;
+      }}
+      .card-title {{ font-size: .85rem; opacity: .75; margin-bottom: 4px; }}
+      .card-value {{ font-size: 1.45rem; font-weight: 750; line-height: 1.2; word-break: break-all; }}
+      .card-sub {{ font-size: .8rem; opacity: .68; margin-top: 4px; }}
+      .card-value.code {{ font-size: 1.05rem; font-family: ui-monospace, Menlo, Consolas, monospace; padding: 4px 0; }}
+
+      .game-row {{
+        display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+        padding: 8px 12px; border-radius: 12px; margin-bottom: 6px;
+        border: 1px solid rgba(128,128,128,.18);
+      }}
+      .game-row:nth-child(odd) {{ background: rgba(128,128,128,.05); }}
+      .game-label {{ min-width: 72px; font-weight: 700; opacity: .8; font-size: .92rem; }}
+      .balls {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+      .ball {{
+        width: 40px; height: 40px; border-radius: 50%;
+        display: inline-flex; align-items: center; justify-content: center;
+        background: radial-gradient(circle at 32% 30%, #3ccf7c 0%, {GREEN} 55%, {GREEN_DARK} 100%);
+        color: #fff; font-weight: 800; font-size: 1rem;
+        box-shadow: 0 2px 4px rgba(0,0,0,.18);
+        font-variant-numeric: tabular-nums;
+      }}
+      .ball.extra {{ background: radial-gradient(circle at 32% 30%, #f3cf55 0%, {GOLD} 55%, #a87d0a 100%); }}
+      .ball.cold  {{ background: radial-gradient(circle at 32% 30%, #7fb2e5 0%, #3b7fc4 55%, #285d93 100%); }}
+      .ball.sm {{ width: 32px; height: 32px; font-size: .85rem; }}
+      .ball-cap {{ display: inline-flex; flex-direction: column; align-items: center; gap: 2px; }}
+      .ball-cap small {{ opacity: .7; font-size: .72rem; }}
+
+      .empty {{
+        text-align: center; padding: 38px 20px; border-radius: 16px;
+        border: 2px dashed rgba(128,128,128,.3);
+      }}
+      .empty .big {{ font-size: 2.6rem; }}
+      .steps {{ text-align: left; display: inline-block; margin-top: 8px; line-height: 1.9; }}
+      .hr {{ height: 1px; background: rgba(128,128,128,.2); margin: 14px 0; }}
     </style>
     """
     compact_css = """
     <style>
       .block-container { max-width: 980px; }
       header, footer { visibility: hidden; height: 0; }
-      .stSidebar { display: none; }
+      [data-testid="stSidebar"] { display: none; }
       .stTabs [data-baseweb="tab-list"] { display: none; }
-      .card { padding: 10px 12px; border-radius: 14px; }
-      .card-value { font-size: 1.15rem; }
+      .hero { padding: 12px 16px; }
     </style>
     """ if compact else ""
     st.markdown(base + compact_css, unsafe_allow_html=True)
 
-def icon_card(icon: str, title: str, value: str, sub: str = ""):
-    st.markdown(
-        f"""
-        <div class="card">
-          <div class="card-title">{icon} {title}</div>
-          <div class="card-value">{value}</div>
-          {f'<div class="card-sub">{sub}</div>' if sub else ''}
-        </div>
-        """,
-        unsafe_allow_html=True,
+
+def cards_row(cards):
+    """cards: lista de (ícone, título, valor, subtítulo[, classe extra do valor])."""
+    html = "".join(
+        f'<div class="card"><div class="card-title">{c[0]} {c[1]}</div>'
+        f'<div class="card-value {c[4] if len(c) > 4 else ""}">{c[2]}</div>'
+        + (f'<div class="card-sub">{c[3]}</div>' if c[3] else "")
+        + "</div>"
+        for c in cards
     )
+    st.markdown(f'<div class="cards">{html}</div>', unsafe_allow_html=True)
+
+
+def balls_html(nums, kind: str = "", small: bool = False, captions=None) -> str:
+    cls = " ".join(x for x in ["ball", kind, "sm" if small else ""] if x)
+    out = []
+    for i, n in enumerate(nums):
+        b = f'<span class="{cls}">{int(n):02d}</span>'
+        if captions is not None:
+            b = f'<span class="ball-cap">{b}<small>{captions[i]}</small></span>'
+        out.append(b)
+    return '<div class="balls">' + "".join(out) + "</div>"
+
+
+def show_games(games, label: str, kind: str = ""):
+    rows = "".join(
+        f'<div class="game-row"><span class="game-label">{label} {i:02d}</span>{balls_html(sorted(g), kind)}</div>'
+        for i, g in enumerate(games, 1)
+    )
+    st.markdown(f"<div>{rows}</div>", unsafe_allow_html=True)
+
+
+def random_score_sample(p, n: int = 20_000, seed: int = 7) -> np.ndarray:
+    """Pontuação de jogos totalmente aleatórios, para comparar com um jogo informado."""
+    rng = np.random.default_rng(seed)
+    picks = np.argpartition(rng.random((n, 60)), 6, axis=1)[:, :6] + 1
+    return np.log(np.clip(p[picks], 1e-12, 1.0)).sum(axis=1)
 
 
 # =========================
 # STREAMLIT APP
 # =========================
-st.set_page_config(page_title="Mega-Sena • Cobertura + Score", layout="wide")
+st.set_page_config(page_title="Gerador de jogos da Mega-Sena", page_icon="🍀", layout="wide")
 
 if "compact" not in st.session_state:
     st.session_state["compact"] = False
 
-# Sidebar
+# ---------- Barra lateral ----------
 with st.sidebar:
-    st.header("📥 Entrada")
-    up = st.file_uploader("Upload do Excel (.xlsx)", type=["xlsx"])
+    st.markdown("## 🍀 Mega-Sena")
 
-    st.divider()
-    st.header("🧾 Exibição")
-    compact_toggle = st.toggle(
-        "Modo compact (impressão/relatório)",
-        value=st.session_state["compact"],
-        key="compact_toggle_sidebar",
+    st.markdown("#### 1. Histórico de sorteios")
+    up = st.file_uploader(
+        "Planilha de resultados (.xlsx)",
+        type=["xlsx"],
+        help="Arquivo Excel com os resultados anteriores (colunas Bola1 a Bola6 e, se possível, Data do Sorteio).",
     )
-    st.session_state["compact"] = compact_toggle
 
-    modo_didatico = st.toggle("Modo didático (avisos)", value=True)
+    st.markdown("#### 2. Seus jogos")
+    n_cobertura = st.number_input(
+        "Quantos jogos gerar", min_value=5, max_value=50, value=20, step=1,
+        help="Os jogos principais são escolhidos para usar a maior variedade possível de números.",
+    )
+    n_top = st.number_input(
+        "Jogos extras", min_value=0, max_value=10, value=2, step=1,
+        help="Jogos adicionais com a maior pontuação, sem repetir demais os números dos principais. Use 0 para desligar.",
+    )
 
-    st.divider()
-    st.header("⚙️ Execução")
-    run_btn = st.button("🚀 Gerar jogos", type="primary", use_container_width=True)
-
-    seed_mode = st.radio("Seed", ["Aleatória", "Fixar"], horizontal=True)
-
+    seed_mode = st.radio(
+        "Tipo de geração",
+        ["Novos jogos a cada clique", "Repetir pelo código"],
+        help="Cada geração tem um código. Informe um código para obter exatamente os mesmos jogos de novo.",
+    )
     seed_text = None
     seed_error = None
-    if seed_mode == "Fixar":
+    if seed_mode == "Repetir pelo código":
         seed_text = st.text_input(
-            "Seed fixa (uint64)",
+            "Código do resultado",
             value=st.session_state.get("seed_text", "123"),
-            help="Use decimal (ex: 123) ou hex (ex: 0xDEADBEEF). Intervalo: 0..2^64-1.",
+            help="O código aparece depois de cada geração (ex.: 0x1A2B3C). Também aceita números comuns, como 123.",
         )
         st.session_state["seed_text"] = seed_text
         try:
             _ = parse_seed_text(seed_text)
         except Exception as e:
-            seed_error = str(e)
+            seed_error = str(e).replace("Seed", "Código")
             st.error(seed_error)
 
-    st.divider()
-    st.header("🧠 Parâmetros")
-    pool_size = st.number_input("POOL_SIZE", min_value=10_000, max_value=2_000_000, value=200_000, step=10_000)
-    scan_top = st.number_input("SCAN_TOP (cobertura)", min_value=5_000, max_value=300_000, value=50_000, step=5_000)
-    n_cobertura = st.number_input("N_COBERTURA (jogos)", min_value=5, max_value=50, value=20, step=1)
-    n_top = st.number_input("N_TOP (top jogos)", min_value=0, max_value=10, value=2, step=1)
+    run_btn = st.button("🎲 Gerar meus jogos", type="primary", use_container_width=True)
 
-    st.divider()
-    st.header("📌 Pesos")
-    w_freq = st.slider("W_FREQ", 0.0, 1.0, 0.55, 0.01)
-    w_recency = st.slider("W_RECENCY", 0.0, 1.0, 0.45, 0.01)
-    recency_lambda = st.number_input("RECENCY_LAMBDA", min_value=0.0, max_value=0.05, value=0.004, step=0.001, format="%.3f")
+    st.markdown("#### 3. Preferências")
+    modo_didatico = st.toggle("Mostrar explicação de como funciona", value=True)
+    compact_toggle = st.toggle(
+        "Modo impressão",
+        value=st.session_state["compact"],
+        key="compact_toggle_sidebar",
+        help="Esconde menus para imprimir a tela com Ctrl+P.",
+    )
+    st.session_state["compact"] = compact_toggle
 
-    st.divider()
-    st.header("🧩 Heurísticas")
-    max_consecutivos = st.number_input("MAX_CONSECUTIVOS", 0, 5, 2, 1, help="Máximo de pares consecutivos encadeados. Ex.: 2 permite 3 números seguidos (10-11-12), mas não 4.")
-    min_impares = st.number_input("MIN_IMPARES", 0, 6, 2, 1)
-    max_impares = st.number_input("MAX_IMPARES", 0, 6, 4, 1)
-    max_por_dezena = st.number_input("MAX_POR_DEZENA", 1, 6, 3, 1)
+    with st.expander("⚙️ Ajustes avançados"):
+        st.caption("Pode deixar como está. Mude apenas se quiser experimentar.")
 
-    st.divider()
-    st.header("🛡️ Cobertura/TOP")
-    cover_beta = st.slider("COVER_BETA", 0.0, 2.0, 0.45, 0.01)
-    max_count_total = st.number_input("MAX_COUNT_PER_NUMBER_TOTAL", 1, 10, 3, 1)
-    max_overlap = st.number_input("MAX_OVERLAP_WITH_COVERAGE", 0, 6, 4, 1, help="Máximo de dezenas em comum com qualquer jogo já escolhido.")
-    dont_increase_peak = st.toggle("DONT_INCREASE_PEAK", value=True)
+        st.markdown("**Como os números são escolhidos**")
+        w_freq = st.slider(
+            "Peso dos números que mais saíram", 0.0, 1.0, 0.55, 0.01,
+            help="Quanto maior, mais os números frequentes no histórico são favorecidos.",
+        )
+        w_recency = st.slider(
+            "Peso dos números que saíram recentemente", 0.0, 1.0, 0.45, 0.01,
+            help="Quanto maior, mais os números dos últimos sorteios são favorecidos. Os dois pesos são ajustados para somar 100%.",
+        )
+        recency_lambda = st.number_input(
+            "Rapidez com que o 'recente' perde força", min_value=0.0, max_value=0.05, value=0.004, step=0.001, format="%.3f",
+            help="Valores maiores dão importância só aos sorteios mais novos. 0 = todos os sorteios contam igual.",
+        )
 
-    st.divider()
-    st.header("🧾 Log")
-    enable_log = st.toggle("Salvar log JSONL", value=False)
-    log_path = st.text_input("LOG_PATH", value=DEFAULT_LOG_PATH, disabled=not enable_log)
+        st.markdown("**Equilíbrio de cada jogo**")
+        min_impares = st.number_input("Mínimo de números ímpares", 0, 6, 2, 1)
+        max_impares = st.number_input("Máximo de números ímpares", 0, 6, 4, 1)
+        max_seguidos = st.number_input(
+            "Máximo de números em sequência", 1, 6, 3, 1,
+            help="Ex.: 10-11-12 são 3 números em sequência. Use 1 para não permitir nenhum número seguido.",
+        )
+        max_por_dezena = st.number_input(
+            "Máximo de números na mesma faixa", 1, 6, 3, 1,
+            help="Faixas: 01–10, 11–20, 21–30, 31–40, 41–50, 51–60.",
+        )
 
-# Apply CSS
+        st.markdown("**Variedade entre os jogos**")
+        cover_beta = st.slider(
+            "Evitar repetir números entre os jogos", 0.0, 2.0, 0.45, 0.01,
+            help="Quanto maior, mais os jogos principais se espalham pelos 60 números.",
+        )
+        max_overlap = st.number_input(
+            "Números em comum permitidos (jogos extras)", 0, 6, 4, 1,
+            help="Um jogo extra pode ter no máximo esta quantidade de números iguais a qualquer outro jogo.",
+        )
+        max_count_total = st.number_input(
+            "Vezes que um número pode aparecer no total", 1, 10, 3, 1,
+            help="Limite de repetições de um mesmo número somando jogos principais e extras.",
+        )
+        dont_increase_peak = st.toggle(
+            "Extras não podem aumentar a repetição máxima", value=True,
+            help="Se ligado, nenhum número passa a aparecer mais vezes do que já aparece nos jogos principais.",
+        )
+
+        st.markdown("**Desempenho**")
+        pool_size = st.number_input(
+            "Jogos candidatos analisados", min_value=10_000, max_value=2_000_000, value=200_000, step=10_000,
+            help="Mais candidatos = escolha mais criteriosa, porém mais demorada.",
+        )
+        scan_top = st.number_input(
+            "Melhores candidatos considerados na escolha final", min_value=5_000, max_value=300_000, value=50_000, step=5_000,
+        )
+
+        st.markdown("**Histórico de gerações**")
+        enable_log = st.toggle("Salvar cada geração em arquivo", value=False)
+        log_path = st.text_input("Nome do arquivo", value=DEFAULT_LOG_PATH, disabled=not enable_log)
+
+# internamente a heurística conta "pares seguidos" (10-11-12 = 2)
+max_consecutivos = int(max_seguidos) - 1
+
 modo_compact = bool(st.session_state["compact"])
 inject_css(modo_compact)
+
 
 def exit_compact():
     st.session_state["compact"] = False
     st.session_state["compact_toggle_sidebar"] = False
 
+
 if modo_compact:
     cols = st.columns([2, 6, 2])
     with cols[0]:
-        st.button("⬅️ Voltar do modo compact", use_container_width=True, on_click=exit_compact)
+        st.button("⬅️ Sair do modo impressão", use_container_width=True, on_click=exit_compact)
 
-st.markdown("## 🎲 Mega-Sena — Gerador (cobertura + top score)")
-st.markdown('<div class="muted">Gere combinações com seed registrada, cobertura de números e seleção por score.</div>', unsafe_allow_html=True)
+st.markdown(
+    """
+    <div class="hero">
+      <h1>🍀 Gerador de jogos da Mega-Sena</h1>
+      <p>Monte jogos variados e equilibrados a partir do histórico de sorteios.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 if modo_didatico:
-    st.info(
-        "📌 **Observação didática**: o algoritmo não prevê resultados. "
-        "Ele usa frequência/recência como ponderação para estudo estatístico e aplica heurísticas + cobertura."
-    )
+    with st.expander("ℹ️ Como funciona (e o que ele **não** faz)", expanded=False):
+        st.markdown(
+            """
+1. **Lê o histórico** de sorteios e calcula quais números saíram mais e quais saíram recentemente.
+2. **Cria milhares de jogos candidatos**, dando um pouco mais de chance a esses números.
+3. **Descarta jogos desequilibrados** (por exemplo, só números pares ou muitos números seguidos).
+4. **Escolhe os jogos finais** espalhando ao máximo os 60 números, para não repetir sempre os mesmos.
 
-# Load dataset
+⚠️ **Importante:** cada sorteio da Mega-Sena é independente e todas as combinações têm a mesma chance.
+Este app é uma ferramenta de **estudo e organização** — nenhum método aumenta a probabilidade de ganhar.
+            """
+        )
+
+# ---------- Carregar dados ----------
 try:
     if up is not None:
         df, excel_sha, excel_name = load_megasena_from_upload(up)
+    elif os.path.exists(DEFAULT_EXCEL_PATH):
+        df, excel_sha, excel_name = load_megasena_from_path(DEFAULT_EXCEL_PATH)
     else:
-        if os.path.exists(DEFAULT_EXCEL_PATH):
-            df, excel_sha, excel_name = load_megasena_from_path(DEFAULT_EXCEL_PATH)
-        else:
-            df = None
+        df = None
 except Exception as e:
-    st.error(f"Erro ao carregar o Excel: {e}")
+    st.error(f"Não consegui ler a planilha: {e}")
     st.stop()
 
 if df is None:
-    st.info("Envie um arquivo Excel (.xlsx) ou coloque `Mega-Sena.xlsx` na mesma pasta do app.")
+    st.markdown(
+        """
+        <div class="empty">
+          <div class="big">📂</div>
+          <h3>Comece enviando o histórico de sorteios</h3>
+          <div class="steps">
+            1. Baixe a planilha de resultados da Mega-Sena (.xlsx).<br/>
+            2. Envie o arquivo em <b>Histórico de sorteios</b>, na barra lateral.<br/>
+            3. Clique em <b>🎲 Gerar meus jogos</b>.
+          </div>
+          <p class="muted" style="margin-top:10px">Dica: se o arquivo se chamar <code>Mega-Sena.xlsx</code> e estiver na pasta do app, ele é carregado sozinho.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
     st.stop()
 
 top_pos = top_by_position_with_pct(df, topk=10)
@@ -938,55 +1115,19 @@ if "runs" not in st.session_state:
 if "last_run_key" not in st.session_state:
     st.session_state["last_run_key"] = None
 
-tab_stats, tab_run, tab_check, tab_report, tab_export, tab_debug = st.tabs(
-    ["📊 Estatísticas", "✅ Jogos", "🎯 Testar jogo", "🧾 Relatório", "⬇️ Exportar", "🧪 Debug"]
+tab_run, tab_stats, tab_check, tab_report, tab_export, tab_debug = st.tabs(
+    ["🎲 Meus jogos", "📊 Estatísticas", "🔍 Conferir um jogo", "📄 Relatório", "⬇️ Baixar arquivos", "🛠️ Detalhes técnicos"]
 )
 
 # =========================
-# Estatísticas
-# =========================
-with tab_stats:
-    left, right = st.columns([1, 1], gap="large")
-
-    with left:
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        st.subheader("Top por posição")
-        for col in BOLAS_COLS:
-            tdf = pd.DataFrame(top_pos[col])
-            st.markdown(f"**{col}**")
-            st.dataframe(tdf, use_container_width=True, hide_index=True)
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    with right:
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        st.subheader("Top geral")
-        tdf = pd.DataFrame(top_all)
-        st.dataframe(tdf, use_container_width=True, hide_index=True)
-
-        chart_df = tdf.copy()
-        chart_df["n"] = chart_df["n"].map(lambda x: f"{int(x):02d}")
-        chart_df = chart_df.set_index("n")[["count"]]
-        st.caption("Top 15 por frequência (barra):")
-        st.bar_chart(chart_df)
-        st.markdown("</div>", unsafe_allow_html=True)
-
-# =========================
-# Execução
+# Meus jogos
 # =========================
 with tab_run:
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.subheader("Geração de jogos")
-    st.caption("A geração pesada só roda quando você clica em **Gerar jogos** na sidebar.")
-
     result = None
-    if run_btn and seed_mode == "Fixar" and seed_error:
-        st.error("Corrija a seed fixa antes de gerar.")
+    if run_btn and seed_mode == "Repetir pelo código" and seed_error:
+        st.error("O código informado não é válido. Corrija-o na barra lateral antes de gerar.")
     elif run_btn:
-        if seed_mode == "Fixar":
-            seed_run = parse_seed_text(seed_text)
-        else:
-            seed_run = secrets.randbits(64)
-
+        seed_run = parse_seed_text(seed_text) if seed_mode == "Repetir pelo código" else secrets.randbits(64)
         w_freq_n, w_recency_n = normalize_weights(w_freq, w_recency)
 
         params = {
@@ -1016,22 +1157,18 @@ with tab_run:
 
         if run_key in st.session_state["runs"]:
             result = st.session_state["runs"][run_key]
-            st.success(f"✅ Reutilizado do cache da sessão • seed={seed_run}")
         else:
-            st.success(f"Iniciando: {now_sp()} • seed={seed_run}")
-
-            with st.spinner("Calculando pesos..."):
+            with st.status("Gerando seus jogos…", expanded=True) as gen_status:
+                st.write("📈 Analisando o histórico de sorteios…")
                 p = build_weights(df, w_freq=w_freq_n, w_recency=w_recency_n, recency_lambda=float(recency_lambda))
 
-            prog = st.progress(0.0)
-            status = st.empty()
+                st.write("🎰 Criando jogos candidatos…")
+                prog = st.progress(0.0)
 
-            def progress_cb(tries, hard_limit, pool_len):
-                frac = min(tries / max(1, hard_limit), 1.0)
-                prog.progress(frac)
-                status.write(f"Tentativas: **{tries:,}** / {hard_limit:,} • Pool válido: **{pool_len:,}**")
+                def progress_cb(tries, hard_limit, pool_len):
+                    frac = min(pool_len / max(1, int(pool_size)), 1.0)
+                    prog.progress(frac, text=f"{fmt_int(pool_len)} de {fmt_int(pool_size)} jogos candidatos")
 
-            with st.spinner("Gerando pool com heurísticas..."):
                 pool, tries = generate_pool_with_progress(
                     p=p,
                     pool_size=int(pool_size),
@@ -1043,10 +1180,7 @@ with tab_run:
                     progress_cb=progress_cb,
                 )
 
-            prog.progress(1.0)
-            status.write(f"Pool final: **{len(pool):,}** (tentativas: {tries:,})")
-
-            with st.spinner("Selecionando jogos com cobertura + TOPs..."):
+                st.write("🧩 Escolhendo a melhor combinação de jogos…")
                 jogos_20, used_20, scored, chosen_set = select_coverage_games(
                     pool, p, n_games=int(n_cobertura), beta=float(cover_beta), scan_top=int(scan_top)
                 )
@@ -1059,9 +1193,7 @@ with tab_run:
                     max_overlap_with_coverage=int(max_overlap),
                     dont_increase_peak=bool(dont_increase_peak),
                 )
-
-            m20 = coverage_metrics(used_20)
-            mt = coverage_metrics(used_total)
+                gen_status.update(label="Jogos gerados!", state="complete", expanded=False)
 
             result = {
                 "timestamp_sp": now_sp(),
@@ -1076,313 +1208,335 @@ with tab_run:
                 "pool_tries": int(tries),
                 "games_coverage": jogos_20,
                 "games_top": top_games,
-                "coverage_metrics_20": m20,
-                "coverage_metrics_total": mt,
+                "coverage_metrics_20": coverage_metrics(used_20),
+                "coverage_metrics_total": coverage_metrics(used_total),
                 "run_key": run_key,
             }
-
             st.session_state["runs"][run_key] = result
 
             if enable_log:
                 if is_cloud():
-                    st.warning("Log desativado automaticamente em ambiente cloud/público.")
+                    st.warning("Salvar histórico em arquivo fica desligado na versão online.")
                 else:
                     try:
                         save_log(result, log_path)
-                        st.info(f"Log salvo em: `{log_path}`")
+                        st.toast(f"Geração salva em {log_path}")
                     except Exception as e:
-                        st.warning(f"Falha ao salvar log: {e}")
+                        st.warning(f"Não foi possível salvar o histórico: {e}")
     else:
         _last = st.session_state.get("last_run_key")
         result = st.session_state["runs"].get(_last) if _last else None
 
     if result is not None:
-        st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
-        st.markdown('<div class="grid">', unsafe_allow_html=True)
-        icon_card("🧬", "Seed", str(result["seed"]), "Reproduzível")
-        icon_card("🔑", "Run key", result["run_key"][:10] + "…", "Identificador")
-        icon_card("🧺", "Pool válido", f"{result['pool_len']:,}", f"Tentativas: {result['pool_tries']:,}")
-        icon_card("🧩", "Distintos (20)", str(result["coverage_metrics_20"]["distinct"]), f"Peak: {result['coverage_metrics_20']['peak']}")
-        st.markdown('</div>', unsafe_allow_html=True)
-        st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
+        m20 = result["coverage_metrics_20"]
+        cards_row([
+            ("🎟️", "Jogos gerados", str(len(result["games_coverage"]) + len(result["games_top"])),
+             f"{len(result['games_coverage'])} principais + {len(result['games_top'])} extras"),
+            ("🔢", "Números diferentes usados", f"{m20['distinct']} de 60",
+             f"nenhum aparece mais de {m20['peak']}×"),
+            ("🔍", "Jogos analisados", fmt_int(result["pool_len"]), "candidatos equilibrados"),
+            ("🔑", "Código do resultado", seed_code(result["seed"]), "anote para repetir estes jogos", "code"),
+        ])
 
-        st.markdown("### ✅ Jogos com cobertura")
-        jogos_df = pd.DataFrame(result["games_coverage"], columns=[f"N{i}" for i in range(1, 7)])
-        st.dataframe(jogos_df, use_container_width=True, hide_index=True)
+        st.markdown("### 🟢 Jogos principais")
+        st.caption("Escolhidos para cobrir o máximo de números diferentes, sem repetir sempre os mesmos.")
+        show_games(result["games_coverage"], "Jogo")
 
-        st.markdown("### 🏆 TOP (sem estragar a cobertura)")
-        if len(result["games_top"]) == 0 and result["params"]["n_top"] > 0:
-            st.warning("Não encontrei TOPs que respeitem as restrições. Afrouxe os limites.")
-        else:
-            top_df = pd.DataFrame(
-                [
-                    {"Jogo": fmt_nums(t["nums"]), "Score": round(float(t["score"]), 4), "Overlap com 20": f"{int(t['overlap_with_20'])}/6"}
-                    for t in result["games_top"]
-                ]
+        if result["params"]["n_top"] > 0:
+            st.markdown("### 🟡 Jogos extras")
+            if result["games_top"]:
+                st.caption("Os jogos de maior pontuação que ainda mantêm a variedade.")
+                show_games([t["nums"] for t in result["games_top"]], "Extra", kind="extra")
+            else:
+                st.info("Nenhum jogo extra atendeu às regras de variedade. Em *Ajustes avançados*, aumente os números em comum permitidos.")
+
+        st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.download_button(
+                "🖨️ Baixar cartões para imprimir (PDF)",
+                data=build_canhoto_pdf_visual_only_picks(result),
+                file_name=f"jogos_megasena_{seed_code(result['seed'])}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                key=f"dl_canhoto_run_{result['run_key']}",
             )
-            st.dataframe(top_df, use_container_width=True, hide_index=True)
-
-        st.markdown("### 🎟️ Canhoto (visual mega-sena — apenas dezenas sugeridas)")
-        canhoto_pdf = build_canhoto_pdf_visual_only_picks(result)
-        st.download_button(
-            "🎟️ Baixar canhoto (PDF)",
-            data=canhoto_pdf,
-            file_name=f"canhoto_visual_megasena_{result['seed']}.pdf",
-            mime="application/pdf",
-            use_container_width=True,
-            key=f"dl_canhoto_run_{result['run_key']}",
+        with c2:
+            with st.popover("📋 Copiar como texto", use_container_width=True):
+                txt = "\n".join(f"Jogo {i:02d}: {fmt_nums(sorted(g))}" for i, g in enumerate(result["games_coverage"], 1))
+                if result["games_top"]:
+                    txt += "\n" + "\n".join(f"Extra {i}: {fmt_nums(sorted(t['nums']))}" for i, t in enumerate(result["games_top"], 1))
+                st.code(txt, language=None)
+    elif not run_btn:
+        st.markdown(
+            """
+            <div class="empty">
+              <div class="big">🎲</div>
+              <h3>Pronto para gerar seus jogos</h3>
+              <div class="steps">
+                1. Escolha <b>quantos jogos</b> quer na barra lateral.<br/>
+                2. Clique em <b>🎲 Gerar meus jogos</b>.<br/>
+                3. Baixe os cartões em PDF para imprimir ou copie os números.
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
 
-    else:
-        st.info("Clique em **Gerar jogos** para rodar. Resultados ficam em cache na sessão.")
+# =========================
+# Estatísticas
+# =========================
+with tab_stats:
+    all_nums = df[BOLAS_COLS].to_numpy().reshape(-1)
+    freq_all = pd.Series(Counter(int(x) for x in all_nums)).reindex(range(1, 61), fill_value=0)
+    n_draws = len(df)
 
-    st.markdown("</div>", unsafe_allow_html=True)
+    cards_row([
+        ("🗂️", "Sorteios no histórico", fmt_int(n_draws), ""),
+        ("📅", "Primeiro sorteio",
+         df[DATA_COL].min().strftime("%d/%m/%Y") if DATA_COL in df.columns and df[DATA_COL].notna().any() else "—", ""),
+        ("📅", "Último sorteio",
+         df[DATA_COL].max().strftime("%d/%m/%Y") if DATA_COL in df.columns and df[DATA_COL].notna().any() else "—", ""),
+        ("🎯", "Chance de acertar a sena", "1 em 50.063.860", "com uma aposta simples de 6 números"),
+    ])
+
+    st.markdown("#### 🗓️ Último sorteio do arquivo")
+    st.markdown(balls_html(sorted(df[BOLAS_COLS].iloc[-1].tolist())), unsafe_allow_html=True)
+
+    c1, c2 = st.columns(2, gap="large")
+    hot = freq_all.sort_values(ascending=False, kind="stable").head(10)
+    cold = freq_all.sort_values(ascending=True, kind="stable").head(10)
+    with c1:
+        st.markdown("#### 🔥 Números que mais saíram")
+        st.markdown(balls_html(hot.index.tolist(), small=True, captions=[f"{v}×" for v in hot.values]), unsafe_allow_html=True)
+    with c2:
+        st.markdown("#### 🧊 Números que menos saíram")
+        st.markdown(balls_html(cold.index.tolist(), kind="cold", small=True, captions=[f"{v}×" for v in cold.values]), unsafe_allow_html=True)
+
+    st.markdown("#### Quantas vezes cada número saiu")
+    chart_df = pd.DataFrame({"Número": [f"{n:02d}" for n in freq_all.index], "Vezes que saiu": freq_all.values}).set_index("Número")
+    st.bar_chart(chart_df, color=GREEN)
+    st.caption("Em sorteios justos, as diferenças entre os números são esperadas e não indicam tendência para o futuro.")
+
+    with st.expander("Ver por ordem de sorteio (1º número sorteado, 2º, …)"):
+        st.caption("Considera a ordem em que as bolas aparecem na planilha.")
+        pcols = st.columns(3)
+        for i, col in enumerate(BOLAS_COLS):
+            with pcols[i % 3]:
+                st.markdown(f"**{i + 1}º número**")
+                tdf = pd.DataFrame(top_pos[col]).rename(columns={"n": "Número", "count": "Vezes", "pct": "% dos sorteios"})
+                tdf["Número"] = tdf["Número"].map(lambda x: f"{x:02d}")
+                tdf["% dos sorteios"] = tdf["% dos sorteios"].map(lambda x: f"{x:.1f}%")
+                st.dataframe(tdf, use_container_width=True, hide_index=True)
 
 # =========================
-# Testar jogo (usuário informa 6 números)
+# Conferir um jogo
 # =========================
 with tab_check:
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.subheader("🎯 Testar um jogo específico")
-    st.caption(
-        "Informe 6 números (1 a 60) e veja se o jogo passa nas heurísticas atuais da sidebar, "
-        "além do score e das estatísticas históricas."
+    st.markdown("#### 🔍 Conferir um jogo")
+    st.caption("Escolha 6 números e veja se o jogo é equilibrado, como ele se compara a jogos aleatórios e se já foi sorteado.")
+
+    escolhidos = st.multiselect(
+        "Seus 6 números",
+        options=list(range(1, 61)),
+        format_func=lambda n: f"{n:02d}",
+        max_selections=6,
+        placeholder="Clique e escolha os números",
+        key="check_nums_select",
     )
+    check_btn = st.button("Conferir jogo", type="primary", disabled=len(escolhidos) != 6)
+    if len(escolhidos) != 6:
+        st.caption(f"Selecionados: {len(escolhidos)} de 6.")
 
-    nums_text = st.text_input(
-        "Números do jogo (separados por vírgula ou espaço)",
-        value=st.session_state.get("check_nums_text", ""),
-        placeholder="Ex.: 05, 12, 23, 34, 45, 56",
-        key="check_nums_text_input",
-    )
-    st.session_state["check_nums_text"] = nums_text
+    if check_btn and len(escolhidos) == 6:
+        nums_parsed = sorted(int(n) for n in escolhidos)
+        w_freq_n, w_recency_n = normalize_weights(w_freq, w_recency)
+        p = build_weights(df, w_freq=w_freq_n, w_recency=w_recency_n, recency_lambda=float(recency_lambda))
+        score = game_score(nums_parsed, p)
+        better_than = float((random_score_sample(p) < score).mean() * 100)
 
-    check_btn = st.button("🔍 Verificar jogo", type="primary")
+        ev = evaluate_game_detailed(
+            nums_parsed,
+            min_impares=int(min_impares),
+            max_impares=int(max_impares),
+            max_consecutivos=int(max_consecutivos),
+            max_por_dezena=int(max_por_dezena),
+        )
+        ja_saiu, info_saiu = check_historical_match(df, nums_parsed)
 
-    if check_btn:
-        raw = nums_text.replace(",", " ").split()
-        parse_error = None
-        nums_parsed = []
-
-        if len(raw) != 6:
-            parse_error = f"Informe exatamente 6 números (você digitou {len(raw)})."
+        st.markdown(balls_html(ev["nums"]), unsafe_allow_html=True)
+        st.write("")
+        if ev["aprovado"]:
+            st.success("✅ Jogo equilibrado: passa em todos os filtros configurados.")
         else:
-            try:
-                nums_parsed = [int(x) for x in raw]
-            except ValueError:
-                parse_error = "Use apenas números inteiros, separados por vírgula ou espaço."
+            st.warning("⚠️ Este jogo foge do equilíbrio configurado em pelo menos um ponto (veja abaixo).")
 
-            if not parse_error:
-                if any(n < 1 or n > 60 for n in nums_parsed):
-                    parse_error = "Todos os números devem estar entre 1 e 60."
-                elif len(set(nums_parsed)) != 6:
-                    parse_error = "Os 6 números devem ser distintos (sem repetição)."
-
-        if parse_error:
-            st.error(parse_error)
+        if ja_saiu:
+            data_txt = ""
+            if info_saiu and "data" in info_saiu:
+                data_txt = f" em {info_saiu['data'].strftime('%d/%m/%Y')}"
+            st.info(f"📌 Essa combinação exata já foi sorteada{data_txt}.")
         else:
-            w_freq_n, w_recency_n = normalize_weights(w_freq, w_recency)
-            p = build_weights(df, w_freq=w_freq_n, w_recency=w_recency_n, recency_lambda=float(recency_lambda))
-            score = game_score(nums_parsed, p)
+            st.caption("Essa combinação exata nunca foi sorteada no histórico do arquivo.")
 
-            ev = evaluate_game_detailed(
-                nums_parsed,
-                min_impares=int(min_impares),
-                max_impares=int(max_impares),
-                max_consecutivos=int(max_consecutivos),
-                max_por_dezena=int(max_por_dezena),
-            )
+        cards_row([
+            ("📊", "Comparado a jogos aleatórios", f"{better_than:.0f}%",
+             "dos jogos aleatórios têm pontuação menor"),
+            ("➕", "Soma dos números", str(ev["soma"]), f"média dos sorteios: {df[BOLAS_COLS].sum(axis=1).mean():.0f}"),
+            ("⚖️", "Ímpares / pares", f"{ev['impares']} / {ev['pares']}", ""),
+            ("🔗", "Maior sequência", str(ev["max_seq"] + 1) if ev["max_seq"] else "—",
+             "números seguidos" if ev["max_seq"] else "nenhum número seguido"),
+        ])
 
-            ja_saiu, info_saiu = check_historical_match(df, nums_parsed)
+        st.markdown("##### Equilíbrio do jogo")
+        st.dataframe(
+            pd.DataFrame(
+                [{"": "✅" if c["ok"] else "❌", "Critério": c["criterio"], "Seu jogo": c["valor"], "Permitido": c["limite"]} for c in ev["checks"]]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
 
-            st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
-
-            if ev["aprovado"]:
-                st.success(f"✅ Jogo **{fmt_nums(ev['nums'])}** aprovado pelas heurísticas atuais.")
-            else:
-                st.warning(f"⚠️ Jogo **{fmt_nums(ev['nums'])}** reprovado em pelo menos um critério (veja a tabela abaixo).")
-
-            if ja_saiu:
-                data_txt = ""
-                if info_saiu and "data" in info_saiu:
-                    data_txt = f" em {info_saiu['data'].strftime('%d/%m/%Y')}"
-                st.info(f"📌 Esta combinação exata (mesmas 6 dezenas) já saiu no histórico{data_txt}.")
-
-            st.markdown('<div class="grid">', unsafe_allow_html=True)
-            icon_card("🧮", "Score (log-prob.)", f"{score:.4f}", "Quanto maior, mais alinhado aos pesos atuais")
-            icon_card("➗", "Soma das dezenas", str(ev["soma"]), "")
-            icon_card("🔢", "Ímpares / Pares", f"{ev['impares']} / {ev['pares']}", "")
-            icon_card("📶", "Maior sequência", str(ev["max_seq"] + 1 if ev["max_seq"] else 0), "números seguidos")
-            st.markdown('</div>', unsafe_allow_html=True)
-
-            st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
-            st.markdown("#### Critérios (heurísticas configuradas na sidebar)")
-            checks_df = pd.DataFrame(
-                [
-                    {
-                        "Critério": c["criterio"],
-                        "Valor do jogo": c["valor"],
-                        "Limite configurado": c["limite"],
-                        "OK?": "✅" if c["ok"] else "❌",
-                    }
-                    for c in ev["checks"]
-                ]
-            )
-            st.dataframe(checks_df, use_container_width=True, hide_index=True)
-
-            st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
-            st.markdown("#### Frequência histórica de cada número do jogo")
-            stats = get_number_stats(df, ev["nums"])
-            stats_df = pd.DataFrame(stats).rename(
-                columns={"n": "Número", "count": "Sorteios em que saiu", "pct": "% dos sorteios"}
-            )
-            stats_df["Número"] = stats_df["Número"].map(lambda x: f"{x:02d}")
-            stats_df["% dos sorteios"] = stats_df["% dos sorteios"].map(lambda x: f"{x:.2f}%")
-            st.dataframe(stats_df, use_container_width=True, hide_index=True)
-    else:
-        st.info("Digite os 6 números e clique em **Verificar jogo**.")
-
-    st.markdown("</div>", unsafe_allow_html=True)
+        st.markdown("##### Quantas vezes cada número já saiu")
+        stats = get_number_stats(df, ev["nums"])
+        st.markdown(
+            balls_html([s_["n"] for s_ in stats], captions=[f"{s_['count']}×" for s_ in stats]),
+            unsafe_allow_html=True,
+        )
+        st.caption(f"Em {fmt_int(len(df))} sorteios. A média esperada para cada número é de {len(df) * 6 / 60:.0f} vezes.")
 
 # =========================
 # Relatório
 # =========================
 with tab_report:
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.subheader("Resumo executivo + Relatório + PDFs")
-
     last_key = st.session_state.get("last_run_key")
     runs = st.session_state.get("runs", {})
     if not last_key or last_key not in runs:
-        st.info("Rode uma geração na aba **Jogos** para criar o relatório.")
+        st.info("Gere seus jogos primeiro (botão **🎲 Gerar meus jogos**, na barra lateral) para ver o relatório.")
     else:
         result = runs[last_key]
-        bullets = build_exec_summary(result)
-
-        st.markdown("### 🧾 Resumo executivo (automático)")
-        for b in bullets:
+        st.markdown("#### 📄 Resumo da geração")
+        for b in build_exec_summary(result):
             st.markdown(f"- {b}")
 
         st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
-
-        st.markdown("### 🎟️ Canhoto (estilo app) — PDF")
-        canhoto_pdf = build_canhoto_pdf_visual_only_picks(result)
-        st.download_button(
-            "🎟️ Baixar canhoto (PDF estilo app)",
-            data=canhoto_pdf,
-            file_name=f"canhoto_visual_megasena_{result['seed']}.pdf",
-            mime="application/pdf",
-            use_container_width=True,
-            key=f"dl_canhoto_report_{result['run_key']}",
-        )
-
-        st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
-
-        st.markdown("### 🧾 Relatório (copiar/colar)")
         report_text = build_report_text(result)
-        st.text_area("Relatório pronto", report_text, height=420)
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.download_button(
+                "📄 Relatório completo (PDF)",
+                data=build_report_pdf(result),
+                file_name=f"relatorio_megasena_{seed_code(result['seed'])}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+        with c2:
+            st.download_button(
+                "🖨️ Cartões para imprimir (PDF)",
+                data=build_canhoto_pdf_visual_only_picks(result),
+                file_name=f"jogos_megasena_{seed_code(result['seed'])}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                key=f"dl_canhoto_report_{result['run_key']}",
+            )
+        with c3:
+            st.download_button(
+                "📝 Relatório em texto (TXT)",
+                data=report_text.encode("utf-8"),
+                file_name=f"relatorio_megasena_{seed_code(result['seed'])}.txt",
+                mime="text/plain",
+                use_container_width=True,
+            )
 
-        st.download_button(
-            "Baixar relatório (TXT)",
-            data=report_text.encode("utf-8"),
-            file_name=f"relatorio_megasena_{result['seed']}.txt",
-            mime="text/plain",
-            use_container_width=True,
-        )
-
-        pdf_bytes = build_report_pdf(result)
-        st.download_button(
-            "📄 Baixar relatório em PDF (texto)",
-            data=pdf_bytes,
-            file_name=f"relatorio_megasena_{result['seed']}.pdf",
-            mime="application/pdf",
-            use_container_width=True,
-        )
-
-        st.caption("Para imprimir: ative **Modo compact** e use Ctrl+P no navegador.")
-    st.markdown("</div>", unsafe_allow_html=True)
+        with st.expander("Ver o relatório em texto"):
+            st.text_area("Relatório", report_text, height=380, label_visibility="collapsed")
+        st.caption("Para imprimir a tela: ligue **Modo impressão** na barra lateral e use Ctrl+P.")
 
 # =========================
-# Export
+# Baixar arquivos
 # =========================
 with tab_export:
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.subheader("⬇️ Exportar resultados")
-
     last_key = st.session_state.get("last_run_key")
     runs = st.session_state.get("runs", {})
     if not last_key or last_key not in runs:
-        st.info("Nenhum resultado para exportar ainda. Rode uma geração na aba **Jogos**.")
+        st.info("Nenhum jogo gerado ainda. Clique em **🎲 Gerar meus jogos** na barra lateral.")
     else:
         result = runs[last_key]
-        jogos_df = pd.DataFrame(result["games_coverage"], columns=[f"N{i}" for i in range(1, 7)])
-
-        top_df = pd.DataFrame(
+        dez_cols = [f"Dezena {i}" for i in range(1, 7)]
+        jogos_df = pd.DataFrame([sorted(g) for g in result["games_coverage"]], columns=dez_cols)
+        jogos_df.insert(0, "Jogo", [f"Jogo {i:02d}" for i in range(1, len(jogos_df) + 1)])
+        extras_df = pd.DataFrame(
             [
-                {"Jogo": fmt_nums(t["nums"]), "Score": round(float(t["score"]), 4), "Overlap com 20": f"{int(t['overlap_with_20'])}/6"}
-                for t in result["games_top"]
-            ]
-        ) if len(result["games_top"]) else pd.DataFrame(columns=["Jogo", "Score", "Overlap com 20"])
-
-        st.download_button(
-            "Baixar JSON do resultado",
-            data=json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8"),
-            file_name=f"megasena_result_{result['seed']}.json",
-            mime="application/json",
-            use_container_width=True,
+                {"Jogo": f"Extra {i}", **dict(zip(dez_cols, sorted(t["nums"]))), "Pontuação": round(float(t["score"]), 4)}
+                for i, t in enumerate(result["games_top"], 1)
+            ],
+            columns=["Jogo", *dez_cols, "Pontuação"],
         )
 
-        st.download_button(
-            "Baixar CSV (20 jogos)",
-            data=jogos_df.to_csv(index=False).encode("utf-8"),
-            file_name=f"megasena_20_{result['seed']}.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
+        st.markdown("#### ⬇️ Baixar arquivos")
+        st.caption(f"Código do resultado: **{seed_code(result['seed'])}**")
 
         out = BytesIO()
         with pd.ExcelWriter(out, engine="openpyxl") as writer:
-            jogos_df.to_excel(writer, sheet_name="20_Jogos", index=False)
-            top_df.to_excel(writer, sheet_name="Top", index=False)
-            pd.DataFrame(result["top_overall"]).to_excel(writer, sheet_name="Top_Geral", index=False)
-
+            pd.concat([jogos_df, extras_df.drop(columns=["Pontuação"])], ignore_index=True).to_excel(writer, sheet_name="Jogos", index=False)
+            extras_df.to_excel(writer, sheet_name="Extras", index=False)
+            pd.DataFrame(result["top_overall"]).rename(
+                columns={"n": "Número", "count": "Vezes que saiu", "pct": "% das bolas"}
+            ).to_excel(writer, sheet_name="Mais sorteados", index=False)
             rows = []
-            for col in BOLAS_COLS:
+            for i, col in enumerate(BOLAS_COLS, 1):
                 for item in result["top_position"][col]:
-                    rows.append({"posicao": col, **item})
-            pd.DataFrame(rows).to_excel(writer, sheet_name="Top_Posicao", index=False)
+                    rows.append({"Ordem do sorteio": f"{i}º número", "Número": item["n"], "Vezes": item["count"], "%": item["pct"]})
+            pd.DataFrame(rows).to_excel(writer, sheet_name="Por ordem de sorteio", index=False)
+            pd.DataFrame({"Resumo": [b.replace("**", "").replace("*", "") for b in build_exec_summary(result)]}).to_excel(
+                writer, sheet_name="Resumo", index=False
+            )
+            pd.json_normalize(result["params"]).to_excel(writer, sheet_name="Ajustes (técnico)", index=False)
 
-            pd.DataFrame([result["coverage_metrics_20"]]).to_excel(writer, sheet_name="Metricas_20", index=False)
-            pd.DataFrame([result["coverage_metrics_total"]]).to_excel(writer, sheet_name="Metricas_Total", index=False)
-            pd.json_normalize(result["params"]).to_excel(writer, sheet_name="Params", index=False)
-
-            report_text = build_report_text(result)
-            pd.DataFrame({"Relatorio": report_text.splitlines()}).to_excel(writer, sheet_name="Relatorio", index=False)
-
-        st.download_button(
-            "Baixar Excel completo (abas)",
-            data=out.getvalue(),
-            file_name=f"megasena_{result['seed']}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
-
-    st.markdown("</div>", unsafe_allow_html=True)
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.download_button(
+                "📊 Planilha Excel com tudo",
+                data=out.getvalue(),
+                file_name=f"megasena_{seed_code(result['seed'])}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                type="primary",
+            )
+        with c2:
+            st.download_button(
+                "📋 Lista de jogos (CSV)",
+                data=pd.concat([jogos_df, extras_df.drop(columns=["Pontuação"])], ignore_index=True).to_csv(index=False).encode("utf-8"),
+                file_name=f"jogos_megasena_{seed_code(result['seed'])}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        with c3:
+            st.download_button(
+                "🧾 Dados completos (JSON)",
+                data=json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8"),
+                file_name=f"megasena_result_{seed_code(result['seed'])}.json",
+                mime="application/json",
+                use_container_width=True,
+                help="Formato para programadores e para reprocessar os dados.",
+            )
 
 # =========================
-# Debug
+# Detalhes técnicos
 # =========================
 with tab_debug:
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.subheader("Debug / Diagnóstico")
+    st.markdown("#### 🛠️ Detalhes técnicos")
     st.markdown(f"- Arquivo: **{excel_name}**")
     st.markdown(f"- SHA256: `{excel_sha}`")
-    st.markdown(f"- Linhas válidas: **{len(df)}**")
+    st.markdown(f"- Sorteios válidos: **{len(df)}**")
+    st.markdown(f"- Gerações guardadas nesta sessão: **{len(st.session_state.get('runs', {}))}**")
 
-    with st.expander("Prévia (15 linhas)", expanded=False):
+    with st.expander("Prévia da planilha (15 primeiras linhas)"):
         st.dataframe(df.head(15), use_container_width=True)
 
-    st.markdown('<div class="hr"></div>', unsafe_allow_html=True)
-    st.markdown("**Cache da sessão**")
-    st.write(f"Runs armazenados: {len(st.session_state.get('runs', {}))}")
-    st.markdown("</div>", unsafe_allow_html=True)
+    last_key = st.session_state.get("last_run_key")
+    if last_key and last_key in st.session_state.get("runs", {}):
+        r = st.session_state["runs"][last_key]
+        with st.expander("Parâmetros e métricas da última geração"):
+            st.markdown(f"Seed: `{r['seed']}` • Run key: `{r['run_key']}` • Tentativas: {fmt_int(r['pool_tries'])}")
+            st.json({"params": r["params"], "metricas_principais": r["coverage_metrics_20"], "metricas_total": r["coverage_metrics_total"]})

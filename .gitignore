@@ -6,7 +6,8 @@ venv/
 env/
 
 # Streamlit
-.streamlit/
+.streamlit/*
+!.streamlit/config.toml
 
 # Dados e logs locais (não versionar)
 Mega-Sena.xlsx
